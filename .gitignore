@@ -16,6 +16,5 @@ runs/*
 *.csv
 .prettierrc
 pyproject.toml
-data/test/
 plots/*
 node_modules/
