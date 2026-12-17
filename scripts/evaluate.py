@@ -196,7 +196,19 @@ def _compute_hv(
     print(f"HV={hv:.6f} ref={ref.tolist()}  front_size={len(front_pts)}  saved→{out}")
 
 
-def _load_checkpoint(checkpoint: str, cfg: Config, device: torch.device):
+def _freeze_module(mod: torch.nn.Module):
+    mod.eval()
+    for p in mod.parameters():
+        p.requires_grad_(False)
+
+
+def _load_checkpoint(
+    checkpoint: str,
+    cfg: Config,
+    device: torch.device,
+    *,
+    reset_weight: bool = False,
+):
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     arch = ckpt.get("arch_cfg")
     if arch:
@@ -218,62 +230,102 @@ def _load_checkpoint(checkpoint: str, cfg: Config, device: torch.device):
         hl_q_state, ll_q_state = ckpt["hl_q"], ckpt["ll_q"]
     except RuntimeError as e:
         raise ValueError(f"Incompatible legacy checkpoint {checkpoint} for current model architecture: {e}") from e
-    vgae.eval()
+    if getattr(vgae, "temporal_enabled", False) and "vgae_graph_states" in ckpt:
+        vgae._graph_states = {k: v.to(device) for k, v in ckpt["vgae_graph_states"].items()}
+    _freeze_module(vgae)
 
-    hl_agent = HLAgent(cfg, device)
+    scalarizer = ParetoScalarizer(cfg)
+    if "scalarizer_state" in ckpt:
+        scalarizer.load_state_dict(ckpt["scalarizer_state"])
+    else:
+        scalarizer.w_accept = float(ckpt.get("w_accept", 0.5))
+        scalarizer.w_cost = float(ckpt.get("w_cost", 0.5))
+
+    if reset_weight:
+        scalarizer.controller.reset_to_initial()
+
+    hl_agent = HLAgent(cfg, device, scalarizer=scalarizer)
     try:
         hl_agent.q_net.load_state_dict(hl_q_state)
         hl_agent.target_net.load_state_dict(hl_q_state)
     except RuntimeError as e:
         raise ValueError(f"Incompatible HL checkpoint {checkpoint}: {e}") from e
     hl_agent.epsilon = 0.0
+    _freeze_module(hl_agent.q_net)
+    _freeze_module(hl_agent.target_net)
 
-    ll_agent = LLAgent(cfg, device)
+    ll_agent = LLAgent(cfg, device, scalarizer=scalarizer)
     try:
         ll_agent.q_net.load_state_dict(ll_q_state)
         ll_agent.target_net.load_state_dict(ll_q_state)
     except RuntimeError as e:
         raise ValueError(f"Incompatible LL checkpoint {checkpoint}: {e}") from e
     ll_agent.epsilon = 0.0
+    _freeze_module(ll_agent.q_net)
+    _freeze_module(ll_agent.target_net)
 
-    scalarizer = ParetoScalarizer(cfg)
-    scalarizer.w_accept = float(ckpt.get("w_accept", 0.5))
-    scalarizer.w_cost = float(ckpt.get("w_cost", 0.5))
     return vgae, hl_agent, ll_agent, scalarizer
 
 
-def _eval_ar_cost(args):
-    from train import run_episode
-
-    cfg = Config()
+def _apply_eval_cfg(args, cfg: Config):
     cfg.train.ablation_mode = args.ablation
+    if args.ablation == "HRL-MLP":
+        cfg.vgae.encoder_type = "mlp"
+    elif getattr(args, "encoder_type", ""):
+        cfg.vgae.encoder_type = args.encoder_type
+    if args.ablation == "HRL-noGRU" or getattr(args, "no_gru", False):
+        cfg.vgae.temporal = False
+    elif getattr(args, "temporal", False):
+        cfg.vgae.temporal = True
+    if args.ablation == "HRL-noPref" or getattr(args, "no_pref_state", False):
+        cfg.train.use_preference_in_state = False
+    if getattr(args, "chebyshev_rho", None) is not None:
+        cfg.pareto.chebyshev_rho = float(args.chebyshev_rho)
     if args.seed is not None:
         cfg.train.seed = int(args.seed)
+    cfg.inference.online_adaptation = bool(getattr(args, "online_adaptation", False))
+    cfg.inference.window_size = int(getattr(args, "window_size", 50))
+    cfg.inference.reset_weight = bool(getattr(args, "reset_weight", False))
+
+
+def _eval_ar_cost(args):
+    import time
+    from scripts.train import run_episode
+
+    cfg = Config()
+    _apply_eval_cfg(args, cfg)
     device = _resolve_device(args.device)
     vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
-        args.checkpoint, cfg, device
+        args.checkpoint, cfg, device, reset_weight=cfg.inference.reset_weight
     )
 
-    w_acc = float(scalarizer.w_accept)
-    w_cost = float(scalarizer.w_cost)
+    loaded_w_acc = float(scalarizer.w_accept)
+    loaded_w_cost = float(scalarizer.w_cost)
     print(
-        f"[ar-cost] using checkpoint weights: w_accept={w_acc:.4f}  w_cost={w_cost:.4f}",
+        f"[run] checkpoint={args.checkpoint} | "
+        f"initial_weight=({loaded_w_acc:.4f}, {loaded_w_cost:.4f}) | "
+        f"reset_weight={cfg.inference.reset_weight} | "
+        f"online_adaptation={cfg.inference.online_adaptation} "
+        f"(window={cfg.inference.window_size})",
         flush=True,
     )
 
     paths = _resolve_episode_paths(args)
     if not paths:
-        print(f"[ar-cost] WARNING: no episodes found under data-dir={args.data_dir}")
+        print(f"[run] WARNING: no episodes found under data-dir={args.data_dir}")
 
     results = []
     with torch.no_grad():
         for path in paths:
+            # Reset controller back to the loaded checkpoint weight per independent episode
+            scalarizer.controller.set_weight(loaded_w_acc)
             random.seed(cfg.train.seed)
             hl_agent._tie_rng = random.Random(cfg.train.seed)
             ll_agent._tie_rng = random.Random(cfg.train.seed + 1)
             G, reqs, _, topo_id = parse_episode(path)
             env = NFVEnvironment(cfg)
             env.reset(G, reqs, topology_id=topo_id)
+            t0 = time.perf_counter()
             stats = run_episode(
                 env,
                 vgae,
@@ -285,19 +337,34 @@ def _eval_ar_cost(args):
                 device,
                 train=False,
                 fixed_weight=None,
+                online_adaptation=cfg.inference.online_adaptation,
+                adaptation_window_size=cfg.inference.window_size,
             )
+            exec_time = time.perf_counter() - t0
             accepted = int(stats.get("accepted", 0))
             rejected = int(stats.get("rejected", 0))
+            generated = int(stats.get("generated_requests", accepted + rejected))
             deploy_cost = float(stats["total_deploy_cost"])
             avg_cost_per_accepted = deploy_cost / accepted if accepted > 0 else 0.0
             entry = {
-                "w_accept": w_acc,
-                "w_cost": w_cost,
+                "checkpoint": args.checkpoint,
+                "initial_w_accept": loaded_w_acc,
+                "initial_w_cost": loaded_w_cost,
+                "final_w_accept": float(stats.get("post_w_accept", loaded_w_acc)),
+                "final_w_cost": float(stats.get("post_w_cost", loaded_w_cost)),
+                "w_accept": float(stats.get("post_w_accept", loaded_w_acc)),
+                "w_cost": float(stats.get("post_w_cost", loaded_w_cost)),
+                "online_adaptation": cfg.inference.online_adaptation,
+                "window_size": cfg.inference.window_size,
+                "window_logs": stats.get("window_logs", []),
                 "acc_ratio": float(stats["acceptance_ratio"]),
                 "deploy_cost": deploy_cost,
                 "avg_cost_per_accepted": avg_cost_per_accepted,
+                "generated_requests": generated,
                 "accepted": accepted,
                 "rejected": rejected,
+                "exec_time_s": exec_time,
+                "inference_time_per_req_ms": (exec_time * 1000.0 / max(1, generated)),
                 "path": path,
                 "ablation": cfg.train.ablation_mode,
                 "seed": int(cfg.train.seed),
@@ -306,7 +373,10 @@ def _eval_ar_cost(args):
             print(
                 f"  {os.path.basename(path)}  AR={entry['acc_ratio']:.4f}  "
                 f"cost={entry['deploy_cost']:.2f}  "
-                f"acc={entry['accepted']} rej={entry['rejected']}",
+                f"cpa={entry['avg_cost_per_accepted']:.2f}  "
+                f"acc={entry['accepted']} rej={entry['rejected']}  "
+                f"w=({loaded_w_acc:.3f}->{entry['final_w_accept']:.3f})  "
+                f"time={exec_time:.2f}s",
                 flush=True,
             )
 
@@ -328,15 +398,13 @@ def _eval_ar_cost(args):
 
 
 def _scan_pareto(args):
-    from train import run_episode
+    from scripts.train import run_episode
 
     cfg = Config()
-    cfg.train.ablation_mode = args.ablation
-    if args.seed is not None:
-        cfg.train.seed = int(args.seed)
+    _apply_eval_cfg(args, cfg)
     device = _resolve_device(args.device)
     vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
-        args.checkpoint, cfg, device
+        args.checkpoint, cfg, device, reset_weight=cfg.inference.reset_weight
     )
 
     paths = _resolve_episode_paths(args)
@@ -456,9 +524,28 @@ def main():
     parser.add_argument("--c-min", type=float, default=None)
     parser.add_argument("--c-max", type=float, default=None)
     parser.add_argument("--ref-front-json", type=str, default="")
-    parser.add_argument("--ablation", type=str, default="HRL-VGAE", choices=["DefaultBaseline", "Random-Fit", "GreedyFIFO", "GreedyLowLevel", "HRL-VGAE", "HRL-noVGAE"])
+    parser.add_argument(
+        "--ablation",
+        type=str,
+        default="HRL-VGAE",
+        choices=[
+            "DefaultBaseline", "Greedy",
+            "Random-Fit", "Random-HL",
+            "GreedyFIFO", "FIFO-HL",
+            "GreedyLowLevel", "Greedy-LL",
+            "HRL-VGAE", "HRL-noVGAE", "HRL-MLP", "HRL-noGRU", "HRL-noPref",
+        ],
+    )
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--online-adaptation", action="store_true")
+    parser.add_argument("--window-size", type=int, default=50)
+    parser.add_argument("--reset-weight", action="store_true")
+    parser.add_argument("--temporal", action="store_true")
+    parser.add_argument("--no-gru", action="store_true")
+    parser.add_argument("--encoder-type", type=str, default="")
+    parser.add_argument("--no-pref-state", action="store_true")
+    parser.add_argument("--chebyshev-rho", type=float, default=None)
     args = parser.parse_args()
 
     ref_pt = None

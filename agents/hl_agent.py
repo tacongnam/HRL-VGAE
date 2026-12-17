@@ -50,9 +50,10 @@ class HLReplayBuffer:
 
 
 class HLAgent:
-    def __init__(self, cfg: Config, device: torch.device):
+    def __init__(self, cfg: Config, device: torch.device, scalarizer: Optional[ParetoScalarizer] = None):
         self.cfg = cfg
         self.device = device
+        self.scalarizer = scalarizer
         self.epsilon = cfg.qnet.eps_start
         self.train_steps = 0
         self._tie_rng = random.Random(cfg.train.seed)
@@ -63,6 +64,22 @@ class HLAgent:
         self.optimizer = optim.Adam(self.q_net.parameters(), lr=cfg.qnet.lr)
         self.buffer = HLReplayBuffer(cfg.qnet.hl_buffer_size)
 
+    def _mask_pref_for_state(self, pw: torch.Tensor) -> torch.Tensor:
+        if not getattr(self.cfg.train, "use_preference_in_state", True) or self.cfg.train.ablation_mode == "HRL-noPref":
+            return torch.zeros_like(pw)
+        return pw
+
+    def _scalarize_q(self, q_np: np.ndarray, w_np: np.ndarray, scalarizer: Optional[ParetoScalarizer] = None) -> np.ndarray:
+        sc = scalarizer if scalarizer is not None else self.scalarizer
+        if sc is not None:
+            return sc.chebyshev_scalarize_q(q_np, w_np)
+        return ParetoScalarizer.scalarize_q(
+            q_np,
+            w_np,
+            rho=float(self.cfg.pareto.chebyshev_rho),
+            eps=float(getattr(self.cfg.pareto, "chebyshev_eps", 1e-6)),
+        )
+
     def select_sfc(
         self,
         z_global: torch.Tensor,
@@ -71,6 +88,7 @@ class HLAgent:
         pareto_w: torch.Tensor,
         z_nodes: Optional[torch.Tensor] = None,
         env=None,
+        scalarizer: Optional[ParetoScalarizer] = None,
     ) -> Optional[Tuple[int, Any]]:
         valid_indices = [
             i for i, q in enumerate(queue) if not q.is_expired(t)
@@ -79,13 +97,13 @@ class HLAgent:
             return None
 
         mode = self.cfg.train.ablation_mode
-        if mode == "DefaultBaseline":
+        if mode in ("DefaultBaseline", "Greedy"):
             best_idx = min(valid_indices, key=lambda i: queue[i].deadline - t)
             return best_idx, queue[best_idx]
-        elif mode == "Random-Fit":
+        elif mode in ("Random-Fit", "Random-HL"):
             chosen = random.choice(valid_indices)
             return chosen, queue[chosen]
-        elif mode == "GreedyFIFO":
+        elif mode in ("GreedyFIFO", "FIFO-HL"):
             best_idx = min(valid_indices, key=lambda i: queue[i].arrival_time)
             return best_idx, queue[best_idx]
 
@@ -106,12 +124,12 @@ class HLAgent:
                 sfc_feats_np = np.stack([queue[i].to_feature_vector(t) for i in valid_indices]).astype(np.float32)
                 sfc_feats_t = torch.from_numpy(sfc_feats_np).to(self.device)
             zg_exp = z_global.unsqueeze(0).expand(m, -1)
-            pw_exp = pareto_w.unsqueeze(0).expand(m, -1)
+            pw_exp = self._mask_pref_for_state(pareto_w).unsqueeze(0).expand(m, -1)
             q_vecs = self.q_net(zg_exp, sfc_feats_t, pw_exp)
             q_np = q_vecs.cpu().numpy()
 
         w_np = pareto_w.detach().cpu().numpy()
-        scores = ParetoScalarizer.scalarize_q(q_np, w_np)
+        scores = self._scalarize_q(q_np, w_np, scalarizer=scalarizer)
         best_score = float(np.max(scores))
         tied = np.flatnonzero(scores >= best_score - 1e-12)
         best_local = int(tied[0]) if len(tied) == 1 else int(self._tie_rng.choice(tied.tolist()))
@@ -143,7 +161,7 @@ class HLAgent:
         self.q_net.train()
         zg_t = torch.stack(z_globals).to(self.device)
         sf_t = torch.stack(sfc_feats).to(self.device)
-        pw_t = torch.stack(pareto_ws).to(self.device)
+        pw_t = self._mask_pref_for_state(torch.stack(pareto_ws).to(self.device))
         current_q = self.q_net(zg_t, sf_t, pw_t)
 
         eval_zg, eval_sf, eval_pw = [], [], []
@@ -159,7 +177,7 @@ class HLAgent:
                 m_next = len(nfeats)
                 eval_zg.append(next_z_globals[i].unsqueeze(0).expand(m_next, -1))
                 eval_sf.append(torch.stack(nfeats) if isinstance(nfeats[0], torch.Tensor) else torch.from_numpy(np.stack(nfeats)))
-                eval_pw.append(next_pareto_ws[i].unsqueeze(0).expand(m_next, -1))
+                eval_pw.append(self._mask_pref_for_state(next_pareto_ws[i]).unsqueeze(0).expand(m_next, -1))
                 slices.append((cursor, cursor + m_next))
                 cursor += m_next
 
@@ -188,7 +206,7 @@ class HLAgent:
                     target_q_vecs[i] = r_vec.astype(np.float32)
                 else:
                     w_next = pw_next_np_all[i]
-                    cand_scores = ParetoScalarizer.scalarize_q(cand_np, w_next)
+                    cand_scores = self._scalarize_q(cand_np, w_next)
                     best_next = int(np.argmax(cand_scores))
                     target_q_vecs[i] = (r_vec + self.cfg.qnet.gamma * cand_np[best_next]).astype(np.float32)
 

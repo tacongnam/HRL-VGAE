@@ -250,42 +250,141 @@ class ParetoArchive:
 
 
 class ParetoScalarizer:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, controller: Optional[Any] = None):
+        from utils.preference_controller import AdaptivePreferenceController
+
         self.cfg = cfg
-        self.w_accept = cfg.pareto.accept_weight_init
-        self.w_cost = cfg.pareto.cost_weight_init
-        self.utopia_accept = 0.0
-        self.utopia_cost = 0.0
-        self.nadir_accept = -cfg.reward.r_fail
-        self.nadir_cost = -cfg.reward.r_fail
-        self._rho = cfg.pareto.chebyshev_rho
+        self.controller = controller if controller is not None else AdaptivePreferenceController(
+            cfg.pareto,
+            seed=cfg.train.seed,
+            validate_targets=False,
+        )
+        self.utopia_accept = 1.0
+        self.utopia_cost = 1.0
+        self.nadir_accept = -float(cfg.pareto.failure_penalty_cost)
+        self.nadir_cost = -float(cfg.pareto.failure_penalty_success)
+        self._rho = float(cfg.pareto.chebyshev_rho)
+        self._eps = float(getattr(cfg.pareto, "chebyshev_eps", 1e-6))
+
+    @property
+    def w_accept(self) -> float:
+        return self.controller.w_acc
+
+    @w_accept.setter
+    def w_accept(self, value: float):
+        self.controller.set_weight(value)
+
+    @property
+    def w_cost(self) -> float:
+        return self.controller.w_cost
+
+    @w_cost.setter
+    def w_cost(self, value: float):
+        self.controller.set_weight(1.0 - float(value))
 
     def sample_weight(self) -> Tuple[float, float]:
-        k = random.randint(0, self.cfg.pareto.num_weight_bins - 1)
-        w = k / max(1, self.cfg.pareto.num_weight_bins - 1)
+        """Continuous uniform sampling within [w_min, w_max] (no discrete bins)."""
+        w = random.uniform(self.controller.w_min, self.controller.w_max)
         return w, 1.0 - w
 
     def update_utopia(self, r_accept: float, r_cost: float):
         m = self.cfg.pareto.utopia_momentum
-        self.utopia_accept = max(self.utopia_accept, r_accept) if r_accept > self.utopia_accept else m * self.utopia_accept + (1.0 - m) * r_accept
-        self.utopia_cost = max(self.utopia_cost, r_cost) if r_cost > self.utopia_cost else m * self.utopia_cost + (1.0 - m) * r_cost
+        self.utopia_accept = (
+            max(self.utopia_accept, r_accept)
+            if r_accept > self.utopia_accept
+            else m * self.utopia_accept + (1.0 - m) * r_accept
+        )
+        self.utopia_cost = (
+            max(self.utopia_cost, r_cost)
+            if r_cost > self.utopia_cost
+            else m * self.utopia_cost + (1.0 - m) * r_cost
+        )
         self.nadir_accept = min(self.nadir_accept, r_accept)
         self.nadir_cost = min(self.nadir_cost, r_cost)
 
+    def utopia_vector(self) -> np.ndarray:
+        return np.array([self.utopia_accept, self.utopia_cost], dtype=np.float64)
+
+    def nadir_vector(self) -> np.ndarray:
+        return np.array([self.nadir_accept, self.nadir_cost], dtype=np.float64)
+
     def scalarize(self, r_accept: float, r_cost: float, w_accept: float, w_cost: float) -> float:
-        return float(w_accept * r_accept + w_cost * r_cost)
+        q = np.array([[r_accept, r_cost]], dtype=np.float64)
+        w = np.array([w_accept, w_cost], dtype=np.float64)
+        return float(
+            self.scalarize_q(
+                q,
+                w,
+                utopia=self.utopia_vector(),
+                nadir=self.nadir_vector(),
+                rho=self._rho,
+                eps=self._eps,
+            )[0]
+        )
 
     @staticmethod
-    def scalarize_q(q_vecs: np.ndarray, pareto_w: np.ndarray) -> np.ndarray:
-        return q_vecs[:, 0] * float(pareto_w[0]) + q_vecs[:, 1] * float(pareto_w[1])
+    def scalarize_q(
+        q_vecs: np.ndarray,
+        pareto_w: np.ndarray,
+        utopia: Optional[np.ndarray] = None,
+        nadir: Optional[np.ndarray] = None,
+        rho: float = 0.05,
+        eps: float = 1e-6,
+    ) -> np.ndarray:
+        q = np.asarray(q_vecs, dtype=np.float64)
+        if q.ndim == 1:
+            q = q.reshape(1, -1)
+        w = np.asarray(pareto_w, dtype=np.float64).reshape(1, 2)
+        z_star = np.array([1.0, 1.0], dtype=np.float64) if utopia is None else np.asarray(utopia, dtype=np.float64)
+        z_nad = np.array([-1.0, -1.0], dtype=np.float64) if nadir is None else np.asarray(nadir, dtype=np.float64)
+        denom = np.maximum(eps, z_star - z_nad)
+        delta = w * (z_star - q) / denom
+        return -(np.max(delta, axis=1) + rho * np.sum(delta, axis=1))
 
-    def adapt_weights(self, recent_accept_ratio: float, recent_cost_norm: float, target_accept: float = 0.9):
-        rate = self.cfg.pareto.weight_adapt_rate * (1.0 + 5.0 * abs(recent_accept_ratio - target_accept))
-        if recent_accept_ratio < target_accept:
-            self.w_accept = min(0.95, self.w_accept + rate)
-        else:
-            self.w_accept = max(0.05, self.w_accept - rate)
-        self.w_cost = 1.0 - self.w_accept
+    def chebyshev_scalarize_q(self, q_vecs: np.ndarray, pareto_w: np.ndarray) -> np.ndarray:
+        return self.scalarize_q(
+            q_vecs,
+            pareto_w,
+            utopia=self.utopia_vector(),
+            nadir=self.nadir_vector(),
+            rho=self._rho,
+            eps=self._eps,
+        )
+
+    def adapt_weights(
+        self,
+        recent_accept_ratio: float,
+        recent_cost_per_accepted: Optional[float] = None,
+        accepted: int = 1,
+        total_cost: float = 0.0,
+    ) -> Tuple[float, float]:
+        return self.controller.update(
+            ar=recent_accept_ratio,
+            accepted=accepted,
+            total_cost=total_cost,
+            cost_per_accepted=recent_cost_per_accepted,
+        )
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "utopia_accept": float(self.utopia_accept),
+            "utopia_cost": float(self.utopia_cost),
+            "nadir_accept": float(self.nadir_accept),
+            "nadir_cost": float(self.nadir_cost),
+            "rho": float(self._rho),
+            "eps": float(self._eps),
+            "controller": self.controller.state_dict(),
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        self.utopia_accept = float(state.get("utopia_accept", self.utopia_accept))
+        self.utopia_cost = float(state.get("utopia_cost", self.utopia_cost))
+        self.nadir_accept = float(state.get("nadir_accept", self.nadir_accept))
+        self.nadir_cost = float(state.get("nadir_cost", self.nadir_cost))
+        self._rho = float(state.get("rho", self._rho))
+        self._eps = float(state.get("eps", self._eps))
+        if "controller" in state:
+            self.controller.load_state_dict(state["controller"])
 
 
 def pareto_front(points: List[Tuple[float, float]]) -> List[Tuple[float, float]]:

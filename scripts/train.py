@@ -28,6 +28,7 @@ from data import discover_episodes, parse_episode
 from env import NFVEnvironment
 from models import MNVGAE
 from utils import (
+    AdaptivePreferenceController,
     MetricsTracker,
     ParetoArchive,
     ParetoScalarizer,
@@ -183,6 +184,8 @@ def run_episode(
     verbose: bool = False,
     fixed_weight: tuple | None = None,
     ll_frozen: bool = False,
+    online_adaptation: bool = False,
+    adaptation_window_size: int = 50,
 ) -> dict:
     ep_hl_r, ep_ll_r, ep_r_acc, ep_r_cost = 0.0, 0.0, 0.0, 0.0
     vgae_loss_acc, hl_loss_acc, ll_loss_acc = 0.0, 0.0, 0.0
@@ -194,12 +197,20 @@ def run_episode(
     if vgae is not None:
         vgae.reset_temporal_state(env.topology_id)
 
+    # Warm-start from current controller weight (never sample discrete bins).
     w_accept, w_cost = (
-        fixed_weight
-        if fixed_weight
-        else (scalarizer.sample_weight() if train else (scalarizer.w_accept, scalarizer.w_cost))
+        (float(fixed_weight[0]), float(fixed_weight[1]))
+        if fixed_weight is not None
+        else (float(scalarizer.w_accept), float(scalarizer.w_cost))
     )
+    init_w_accept, init_w_cost = w_accept, w_cost
     pareto_w = torch.tensor([w_accept, w_cost], dtype=torch.float32, device=device)
+
+    # Window tracking for optional inference-time online adaptation
+    win_accepted = 0
+    win_attempted = 0
+    win_cost = 0.0
+    window_logs = []
 
     z_nodes, z_global, x, ei, mu, logvar = encode_graph(vgae, env, device, cfg)
     graph_dirty = False
@@ -243,7 +254,9 @@ def run_episode(
             z_nodes_cpu = z_nodes.cpu() if train else None
             sfc_vgae_count = 0
 
-        hl_res = hl_agent.select_sfc(z_global, env.queue, env.t, pareto_w, z_nodes=z_nodes, env=env)
+        hl_res = hl_agent.select_sfc(
+            z_global, env.queue, env.t, pareto_w, z_nodes=z_nodes, env=env, scalarizer=scalarizer
+        )
         if hl_res is None:
             done = env.step_time()
             if not done:
@@ -271,6 +284,7 @@ def run_episode(
             chosen_node = ll_agent.select_node(
                 z_global, z_prev, z_nodes, vnf_feat, sfc_feat, ll_mask_i, pareto_w,
                 current_source=curr_src, G=env.G, k_hop=cfg.train.k_hop_explore, t=cur_t,
+                scalarizer=scalarizer,
             )
             if chosen_node is None:
                 embedding_failed = True
@@ -468,16 +482,52 @@ def run_episode(
             )
 
         if train and (sfc_total_count % cfg.train.train_interval_sfc == 0):
-            if cfg.train.ablation_mode in ["HRL-VGAE", "HRL-noVGAE", "Random-Fit", "GreedyFIFO"] and not ll_frozen:
+            if cfg.train.ablation_mode in [
+                "HRL-VGAE", "HRL-noVGAE", "HRL-MLP", "HRL-noGRU", "HRL-noPref",
+                "Random-Fit", "Random-HL", "GreedyFIFO", "FIFO-HL",
+            ] and not ll_frozen:
                 loss_ll = ll_agent.train_step()
                 if loss_ll is not None:
                     ll_loss_acc += loss_ll
                     ll_updates += 1
-            if cfg.train.ablation_mode in ["HRL-VGAE", "HRL-noVGAE", "GreedyLowLevel"]:
+            if cfg.train.ablation_mode in [
+                "HRL-VGAE", "HRL-noVGAE", "HRL-MLP", "HRL-noGRU", "HRL-noPref",
+                "GreedyLowLevel", "Greedy-LL",
+            ]:
                 loss_hl = hl_agent.train_step()
                 if loss_hl is not None:
                     hl_loss_acc += loss_hl
                     hl_updates += 1
+
+        if (not train) and online_adaptation and (fixed_weight is None):
+            win_attempted += 1
+            if not embedding_failed:
+                win_accepted += 1
+                win_cost += deploy_cost
+            if win_attempted >= max(1, int(adaptation_window_size)):
+                win_ar = win_accepted / win_attempted
+                win_cpa = (win_cost / win_accepted) if win_accepted > 0 else None
+                prev_w = (w_accept, w_cost)
+                w_accept, w_cost = scalarizer.adapt_weights(
+                    win_ar,
+                    win_cpa,
+                    accepted=win_accepted,
+                    total_cost=win_cost,
+                )
+                pareto_w = torch.tensor([w_accept, w_cost], dtype=torch.float32, device=device)
+                window_logs.append({
+                    "window_idx": len(window_logs) + 1,
+                    "attempted": win_attempted,
+                    "accepted": win_accepted,
+                    "ar": win_ar,
+                    "total_cost": win_cost,
+                    "cost_per_accepted": win_cpa if win_cpa is not None else 0.0,
+                    "prev_w_acc": prev_w[0],
+                    "prev_w_cost": prev_w[1],
+                    "new_w_acc": w_accept,
+                    "new_w_cost": w_cost,
+                })
+                win_accepted, win_attempted, win_cost = 0, 0, 0.0
 
         sfc_step_count += 1
         if not env.queue:
@@ -486,6 +536,30 @@ def run_episode(
                 z_nodes, z_global, x, ei, _mu, _logvar = encode_graph(vgae, env, device, cfg)
                 z_nodes_cpu = z_nodes.cpu() if train else None
                 graph_dirty = False
+
+    if (not train) and online_adaptation and (fixed_weight is None) and win_attempted > 0:
+        win_ar = win_accepted / win_attempted
+        win_cpa = (win_cost / win_accepted) if win_accepted > 0 else None
+        prev_w = (w_accept, w_cost)
+        w_accept, w_cost = scalarizer.adapt_weights(
+            win_ar,
+            win_cpa,
+            accepted=win_accepted,
+            total_cost=win_cost,
+        )
+        pareto_w = torch.tensor([w_accept, w_cost], dtype=torch.float32, device=device)
+        window_logs.append({
+            "window_idx": len(window_logs) + 1,
+            "attempted": win_attempted,
+            "accepted": win_accepted,
+            "ar": win_ar,
+            "total_cost": win_cost,
+            "cost_per_accepted": win_cpa if win_cpa is not None else 0.0,
+            "prev_w_acc": prev_w[0],
+            "prev_w_cost": prev_w[1],
+            "new_w_acc": w_accept,
+            "new_w_cost": w_cost,
+        })
 
     if pareto_archive is not None and env.accepted > 0:
         pareto_archive.add(
@@ -499,17 +573,28 @@ def run_episode(
             total_deploy_cost=env.total_deploy_cost,
         )
 
-    if train and not fixed_weight:
-        scalarizer.adapt_weights(
-            env.acceptance_ratio(),
-            min(1.0, (env.total_deploy_cost / max(1.0, env.accepted)) / 1000.0),
+    cost_per_accepted_val = (env.total_deploy_cost / env.accepted) if env.accepted > 0 else None
+    post_w_accept, post_w_cost = w_accept, w_cost
+    if train and fixed_weight is None:
+        scalarizer.controller.observe_training_sample(
+            env.acceptance_ratio(), env.accepted, cost_per_accepted_val
         )
-        scalarizer.w_accept = scalarizer.w_accept * 0.9 + w_accept * 0.1
-        scalarizer.w_cost = 1.0 - scalarizer.w_accept
+        post_w_accept, post_w_cost = scalarizer.adapt_weights(
+            env.acceptance_ratio(),
+            cost_per_accepted_val,
+            accepted=env.accepted,
+            total_cost=env.total_deploy_cost,
+        )
+
+    generated_requests = len(env._all_requests) if getattr(env, "_dataset_mode", False) else env.total_attempted
 
     return {
         "hl_reward": ep_hl_r, "ll_reward": ep_ll_r,
+        "r_acc_mean": (ep_r_acc / env.accepted) if env.accepted > 0 else 0.0,
+        "r_cost_mean": (ep_r_cost / env.accepted) if env.accepted > 0 else 0.0,
         "acceptance_ratio": env.acceptance_ratio(),
+        "generated_requests": int(generated_requests),
+        "attempted_requests": int(env.total_attempted),
         "accepted": env.accepted, "rejected": env.rejected,
         "vgae_loss": vgae_loss_acc / max(1, vgae_updates),
         "hl_loss": hl_loss_acc / max(1, hl_updates),
@@ -517,9 +602,11 @@ def run_episode(
         "hl_updates": hl_updates, "ll_updates": ll_updates,
         "epsilon_hl": hl_agent.epsilon, "epsilon_ll": ll_agent.epsilon,
         "total_deploy_cost": env.total_deploy_cost,
-        "avg_cost_per_accepted": (env.total_deploy_cost / env.accepted) if env.accepted > 0 else 0.0,
+        "avg_cost_per_accepted": cost_per_accepted_val if cost_per_accepted_val is not None else 0.0,
         "total_node_placement_cost": env.total_node_placement_cost,
-        "w_accept": w_accept, "w_cost": w_cost,
+        "w_accept": init_w_accept, "w_cost": init_w_cost,
+        "post_w_accept": post_w_accept, "post_w_cost": post_w_cost,
+        "window_logs": window_logs,
         "pareto_archive_size": len(pareto_archive) if pareto_archive else 0,
     }
 
@@ -537,9 +624,18 @@ def main():
     parser.add_argument("--archive-size", type=int, default=200)
     parser.add_argument("--train-file", type=str, default="")
     parser.add_argument("--pretrained-vgae", type=str, default="")
-    parser.add_argument("--ablation", type=str, default="HRL-VGAE",
-                        choices=["DefaultBaseline", "Random-Fit", "GreedyFIFO",
-                                 "GreedyLowLevel", "HRL-VGAE", "HRL-noVGAE"])
+    parser.add_argument(
+        "--ablation",
+        type=str,
+        default="HRL-VGAE",
+        choices=[
+            "DefaultBaseline", "Greedy",
+            "Random-Fit", "Random-HL",
+            "GreedyFIFO", "FIFO-HL",
+            "GreedyLowLevel", "Greedy-LL",
+            "HRL-VGAE", "HRL-noVGAE", "HRL-MLP", "HRL-noGRU", "HRL-noPref",
+        ],
+    )
     parser.add_argument("--ll-checkpoint", type=str, default="")
     parser.add_argument("--resume-train", action="store_true")
     parser.add_argument("--save-replay-buffer", action="store_true")
@@ -549,10 +645,48 @@ def main():
     parser.add_argument("--val-dir", type=str, default="")
     parser.add_argument("--best-checkpoint", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--controller-mode",
+        type=str,
+        default="operational_feedback",
+        choices=["operational_feedback", "ar_only", "fixed", "random_continuous"],
+    )
+    parser.add_argument("--target-ar", type=float, default=None)
+    parser.add_argument("--cost-budget", type=float, default=None)
+    parser.add_argument("--alpha-w", type=float, default=0.05)
+    parser.add_argument("--lambda-cost", type=float, default=1.0)
+    parser.add_argument("--deadband", type=float, default=0.05)
+    parser.add_argument("--s-ar", type=float, default=None)
+    parser.add_argument("--s-c", type=float, default=None)
+    parser.add_argument("--chebyshev-rho", type=float, default=0.05)
+    parser.add_argument("--temporal", action="store_true")
+    parser.add_argument("--no-gru", action="store_true")
+    parser.add_argument("--encoder-type", type=str, default="vgae", choices=["vgae", "gcn", "mlp"])
+    parser.add_argument("--no-pref-state", action="store_true")
+    parser.add_argument("--weight-history-csv", type=str, default="")
     args = parser.parse_args()
 
     cfg = Config()
     cfg.train.ablation_mode = args.ablation
+    if args.ablation == "HRL-MLP":
+        cfg.vgae.encoder_type = "mlp"
+    else:
+        cfg.vgae.encoder_type = args.encoder_type
+    if args.ablation == "HRL-noGRU" or args.no_gru:
+        cfg.vgae.temporal = False
+    elif args.temporal:
+        cfg.vgae.temporal = True
+    if args.ablation == "HRL-noPref" or args.no_pref_state:
+        cfg.train.use_preference_in_state = False
+    cfg.pareto.controller_mode = args.controller_mode
+    cfg.pareto.target_ar = args.target_ar
+    cfg.pareto.cost_budget = args.cost_budget
+    cfg.pareto.alpha_w = float(args.alpha_w)
+    cfg.pareto.lambda_cost = float(args.lambda_cost)
+    cfg.pareto.deadband = float(args.deadband)
+    cfg.pareto.s_ar = args.s_ar
+    cfg.pareto.s_c = args.s_c
+    cfg.pareto.chebyshev_rho = float(args.chebyshev_rho)
     if args.seed is not None:
         cfg.train.seed = int(args.seed)
     set_seeds(cfg.train.seed, deterministic=args.deterministic)
@@ -568,15 +702,20 @@ def main():
         root, ext = os.path.splitext(args.checkpoint)
         best_ckpt_path = f"{root}_best{ext or '.pt'}"
 
+    controller = AdaptivePreferenceController(
+        cfg.pareto,
+        seed=cfg.train.seed,
+        validate_targets=(cfg.pareto.controller_mode == "operational_feedback"),
+    )
+    scalarizer = ParetoScalarizer(cfg, controller=controller)
     env = NFVEnvironment(cfg)
     vgae = MNVGAE(cfg).to(device)
-    hl_agent = HLAgent(cfg, device)
-    ll_agent = LLAgent(cfg, device)
+    hl_agent = HLAgent(cfg, device, scalarizer=scalarizer)
+    ll_agent = LLAgent(cfg, device, scalarizer=scalarizer)
     vgae_optimizer = (
         load_pretrained_vgae(vgae, args.pretrained_vgae, device, cfg)
         if args.pretrained_vgae else optim.Adam(vgae.parameters(), lr=cfg.vgae.lr)
     )
-    scalarizer = ParetoScalarizer(cfg)
 
     ll_frozen = False
     if args.ll_checkpoint:
@@ -622,8 +761,15 @@ def main():
             ll_agent.epsilon = float(_rckpt.get("epsilon_ll", ll_agent.epsilon))
         hl_agent.train_steps = int(_rckpt.get("hl_train_steps", 0))
         ll_agent.train_steps = int(_rckpt.get("ll_train_steps", 0))
-        scalarizer.w_accept = float(_rckpt.get("w_accept", scalarizer.w_accept))
-        scalarizer.w_cost = float(_rckpt.get("w_cost", scalarizer.w_cost))
+        if "scalarizer_state" in _rckpt:
+            scalarizer.load_state_dict(_rckpt["scalarizer_state"])
+        else:
+            scalarizer.w_accept = float(_rckpt.get("w_accept", scalarizer.w_accept))
+            scalarizer.w_cost = float(_rckpt.get("w_cost", scalarizer.w_cost))
+        if vgae.temporal_enabled and "vgae_graph_states" in _rckpt:
+            vgae._graph_states = {
+                k: v.to(device) for k, v in _rckpt["vgae_graph_states"].items()
+            }
         start_epoch = int(_rckpt.get("epoch", 0)) + 1
         global_ep = int(_rckpt.get("global_ep", 0))
         best_val_ar = float(_rckpt.get("best_val_ar", -1.0))
@@ -669,8 +815,14 @@ def main():
             "hl_opt": hl_agent.optimizer.state_dict(),
             "ll_opt": ll_agent.optimizer.state_dict(),
             "vgae_opt": vgae_optimizer.state_dict() if vgae_optimizer is not None else None,
-            "w_accept": scalarizer.w_accept,
-            "w_cost": scalarizer.w_cost,
+            "w_accept": float(scalarizer.w_accept),
+            "w_cost": float(scalarizer.w_cost),
+            "scalarizer_state": scalarizer.state_dict(),
+            "vgae_graph_states": (
+                {k: v.detach().cpu() for k, v in vgae._graph_states.items()}
+                if getattr(vgae, "temporal_enabled", False)
+                else {}
+            ),
             "epsilon_hl": hl_agent.epsilon,
             "epsilon_ll": ll_agent.epsilon,
             "hl_train_steps": hl_agent.train_steps,
@@ -734,6 +886,7 @@ def main():
                             f"HL_L={m.hl_loss:.4f} LL_L={m.ll_loss:.4f} VGAE_L={m.vgae_loss:.4f} | "
                             f"eps={m.epsilon:.3f} | DeployCost={m.total_deploy_cost:.2f} AvgCost={avg_c:.2f} "
                             f"NodeCost={stats.get('total_node_placement_cost', 0.0):.2f} | "
+                            f"w=({stats['w_accept']:.3f}->{stats['post_w_accept']:.3f}) | "
                             f"Archive={stats['pareto_archive_size']} | time={time.perf_counter() - ep_start:.1f}s",
                             flush=True,
                         )
@@ -767,7 +920,25 @@ def main():
 
     if start_epoch > args.epochs:
         print(f"Checkpoint already at epoch >= {args.epochs}: {args.checkpoint}")
-    print(f"\nSaved checkpoint: {args.checkpoint}")
+
+    wh_path = args.weight_history_csv
+    if not wh_path and args.csv:
+        csv_dir = os.path.dirname(os.path.abspath(args.csv))
+        wh_path = os.path.join(csv_dir, "weight_history.csv")
+    if wh_path and scalarizer.controller.history:
+        import csv as _csv
+        os.makedirs(os.path.dirname(os.path.abspath(wh_path)), exist_ok=True)
+        fieldnames = list(scalarizer.controller.history[0].to_dict().keys())
+        with open(wh_path, "w", newline="") as f:
+            w = _csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            for rec in scalarizer.controller.history:
+                w.writerow(rec.to_dict())
+
+    print(
+        f"\nSaved checkpoint: {args.checkpoint} "
+        f"(final w_acc={scalarizer.w_accept:.4f}, w_cost={scalarizer.w_cost:.4f})"
+    )
 
 
 if __name__ == "__main__":

@@ -27,9 +27,10 @@ class LLReplayBuffer:
 
 
 class LLAgent:
-    def __init__(self, cfg: Config, device: torch.device):
+    def __init__(self, cfg: Config, device: torch.device, scalarizer: ParetoScalarizer | None = None):
         self.cfg = cfg
         self.device = device
+        self.scalarizer = scalarizer
         self.epsilon = cfg.qnet.eps_start
         self.train_steps = 0
         self._tie_rng = random.Random(cfg.train.seed + 1)
@@ -39,6 +40,22 @@ class LLAgent:
         self.target_net.eval()
         self.optimizer = optim.Adam(self.q_net.parameters(), lr=cfg.qnet.lr)
         self.buffer = LLReplayBuffer(cfg.qnet.ll_buffer_size)
+
+    def _mask_pref_for_state(self, pw: torch.Tensor) -> torch.Tensor:
+        if not getattr(self.cfg.train, "use_preference_in_state", True) or self.cfg.train.ablation_mode == "HRL-noPref":
+            return torch.zeros_like(pw)
+        return pw
+
+    def _scalarize_q(self, q_np: np.ndarray, w_np: np.ndarray, scalarizer: ParetoScalarizer | None = None) -> np.ndarray:
+        sc = scalarizer if scalarizer is not None else self.scalarizer
+        if sc is not None:
+            return sc.chebyshev_scalarize_q(q_np, w_np)
+        return ParetoScalarizer.scalarize_q(
+            q_np,
+            w_np,
+            rho=float(self.cfg.pareto.chebyshev_rho),
+            eps=float(getattr(self.cfg.pareto, "chebyshev_eps", 1e-6)),
+        )
 
     def select_node(
         self,
@@ -53,13 +70,14 @@ class LLAgent:
         G: nx.Graph | None = None,
         k_hop: int = 3,
         t: float = 0.0,
+        scalarizer: ParetoScalarizer | None = None,
     ) -> int | None:
         valid_nodes = np.flatnonzero(cpu_mask)
         if valid_nodes.size == 0:
             return None
 
         mode = self.cfg.train.ablation_mode
-        if mode in ["DefaultBaseline", "GreedyLowLevel"] and G is not None:
+        if mode in ["DefaultBaseline", "Greedy", "GreedyLowLevel", "Greedy-LL"] and G is not None:
             def _cpu_free(n: int) -> float:
                 nd = G.nodes[n]
                 times = nd["_cpu_times"]
@@ -99,12 +117,12 @@ class LLAgent:
             zp_exp = z_prev_node.unsqueeze(0).expand(k, -1)
             vf_exp = vnf_features.unsqueeze(0).expand(k, -1)
             sf_exp = sfc_features.unsqueeze(0).expand(k, -1)
-            pw_exp = pareto_w.unsqueeze(0).expand(k, -1)
+            pw_exp = self._mask_pref_for_state(pareto_w).unsqueeze(0).expand(k, -1)
             q_vecs = self.q_net(zg_exp, zp_exp, z_valid, vf_exp, sf_exp, pw_exp)
             q_np = q_vecs.cpu().numpy()
 
         w_np = pareto_w.detach().cpu().numpy()
-        scores = ParetoScalarizer.scalarize_q(q_np, w_np)
+        scores = self._scalarize_q(q_np, w_np, scalarizer=scalarizer)
         best_score = float(np.max(scores))
         tied = np.flatnonzero(scores >= best_score - 1e-12)
         best_local = int(tied[0]) if len(tied) == 1 else int(self._tie_rng.choice(tied.tolist()))
@@ -130,7 +148,7 @@ class LLAgent:
             torch.stack(zc_l).to(self.device),
             torch.stack(vf_l).to(self.device),
             torch.stack(sf_l).to(self.device),
-            torch.stack(pw_l).to(self.device),
+            self._mask_pref_for_state(torch.stack(pw_l).to(self.device)),
         )
 
         eval_zg, eval_zp, eval_zv, eval_vf, eval_sf, eval_pw = [], [], [], [], [], []
@@ -153,7 +171,7 @@ class LLAgent:
                     eval_zv.append(n_all_z[valid_idx])
                     eval_vf.append(nvf.unsqueeze(0).expand(k, -1))
                     eval_sf.append(nsf.unsqueeze(0).expand(k, -1))
-                    eval_pw.append(npw.unsqueeze(0).expand(k, -1))
+                    eval_pw.append(self._mask_pref_for_state(npw).unsqueeze(0).expand(k, -1))
                     slices.append((cursor, cursor + k))
                     cursor += k
 
@@ -184,7 +202,7 @@ class LLAgent:
             else:
                 cand_np = all_cand_np[st:ed]
                 npw = ns[6].detach().cpu().numpy()
-                cand_scores = ParetoScalarizer.scalarize_q(cand_np, npw)
+                cand_scores = self._scalarize_q(cand_np, npw)
                 best_next = int(np.argmax(cand_scores))
                 target_q_vecs.append((r_vec + self.cfg.qnet.gamma * cand_np[best_next]).astype(np.float32))
 

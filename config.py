@@ -73,11 +73,21 @@ class DeployCostConfig:
 @dataclass
 class ParetoConfig:
     enabled: bool = True
-    num_weight_bins: int = 11
     chebyshev_rho: float = 0.05
+    chebyshev_eps: float = 1e-6
     accept_weight_init: float = 0.5
     cost_weight_init: float = 0.5
-    weight_adapt_rate: float = 0.01
+    w_min: float = 0.05
+    w_max: float = 0.95
+    controller_mode: str = "operational_feedback"  # "operational_feedback", "ar_only", "fixed", "random_continuous"
+    target_ar: Optional[float] = None
+    cost_budget: Optional[float] = None
+    alpha_w: float = 0.05
+    lambda_cost: float = 1.0
+    deadband: float = 0.05
+    s_ar: Optional[float] = None
+    s_c: Optional[float] = None
+    weight_adapt_rate: float = 0.01  # legacy ar_only step size
     utopia_momentum: float = 0.98
     front_log_every: int = 25
     hv_ref_cost: float = -25.0
@@ -126,6 +136,26 @@ class TrainConfig:
     train_interval_sfc: int = 4
     k_hop_explore: int = 3
     ablation_mode: str = "HRL-VGAE"
+    use_preference_in_state: bool = True
+
+
+@dataclass
+class InferenceConfig:
+    online_adaptation: bool = False
+    window_size: int = 50
+    reset_weight: bool = False
+
+
+@dataclass
+class ExperimentScenarioConfig:
+    topology: str = "COGENT"
+    workload: str = "Normal"
+    server_distribution: str = "Uniform"
+    scenario_id: int = 0
+
+    @property
+    def scenario_key(self) -> str:
+        return f"{self.topology.lower()}_{self.server_distribution.lower()}_{self.workload.lower()}"
 
 
 @dataclass
@@ -136,6 +166,8 @@ class Config:
     qnet: QNetConfig = field(default_factory=QNetConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
+    inference: InferenceConfig = field(default_factory=InferenceConfig)
+    experiment_scenario: ExperimentScenarioConfig = field(default_factory=ExperimentScenarioConfig)
     deploy_cost: DeployCostConfig = field(default_factory=DeployCostConfig)
     pareto: ParetoConfig = field(default_factory=ParetoConfig)
 

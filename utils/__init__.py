@@ -31,6 +31,7 @@ from .pareto_indicator import (
 )
 from .metrics import EpisodeMetrics, MetricsTracker
 from .logger import TrainingLogger
+from .preference_controller import AdaptivePreferenceController, ControllerUpdateRecord
 
 __all__ = [
     "VNF",
@@ -60,4 +61,6 @@ __all__ = [
     "EpisodeMetrics",
     "MetricsTracker",
     "TrainingLogger",
+    "AdaptivePreferenceController",
+    "ControllerUpdateRecord",
 ]
