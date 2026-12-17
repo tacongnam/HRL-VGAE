@@ -2,9 +2,14 @@ import argparse
 import csv
 import json
 import os
+import sys
 import time
 import tracemalloc
 from pathlib import Path
+
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -16,7 +21,7 @@ from agents.ll_agent import LLAgent
 from config import Config
 from env.nfv_env import NFVEnvironment
 from models import MNVGAE
-from train import run_episode, set_seeds
+from scripts.train import run_episode, set_seeds
 from utils.pareto import ParetoScalarizer
 from utils.stats_agg import bootstrap_ci, descriptive_stats
 

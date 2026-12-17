@@ -418,7 +418,7 @@ def train_one(train_file: Path, checkpoint: Path, csv_path: Path, epochs: int, a
     ensure_dir(checkpoint.parent)
     ensure_dir(csv_path.parent)
     cmd = [
-        sys.executable, str(PROJECT_ROOT / "train.py"),
+        sys.executable, str(PROJECT_ROOT / "scripts" / "train.py"),
         "--train-file", str(train_file),
         "--checkpoint", str(checkpoint),
         "--csv", str(csv_path),
@@ -435,7 +435,7 @@ def train_one(train_file: Path, checkpoint: Path, csv_path: Path, epochs: int, a
 def evaluate_screen_single(checkpoint: Path, episode_path: Path, screen_out: Path, ablation: str, device: str) -> int:
     ensure_dir(screen_out.parent)
     cmd = [
-        sys.executable, str(PROJECT_ROOT / "evaluate.py"),
+        sys.executable, str(PROJECT_ROOT / "scripts" / "evaluate.py"),
         "--ar-cost-only",
         "--checkpoint", str(checkpoint),
         "--single-episode", str(episode_path),
@@ -450,7 +450,7 @@ def evaluate_screen_single(checkpoint: Path, episode_path: Path, screen_out: Pat
 def evaluate_screen_filelist(checkpoint: Path, episode_files: List[Path], screen_out: Path, ablation: str, device: str) -> int:
     ensure_dir(screen_out.parent)
     cmd = [
-        sys.executable, str(PROJECT_ROOT / "evaluate.py"),
+        sys.executable, str(PROJECT_ROOT / "scripts" / "evaluate.py"),
         "--ar-cost-only",
         "--checkpoint", str(checkpoint),
         "--episodes", *[str(ep) for ep in episode_files],
@@ -468,7 +468,7 @@ def evaluate_pareto_single(checkpoint: Path, episode_path: Path, pareto_out: Pat
     ensure_dir(pareto_out.parent)
     ensure_dir(hv_out.parent)
     cmd = [
-        sys.executable, str(PROJECT_ROOT / "evaluate.py"),
+        sys.executable, str(PROJECT_ROOT / "scripts" / "evaluate.py"),
         "--pareto-scan",
         "--checkpoint", str(checkpoint),
         "--single-episode", str(episode_path),
@@ -788,6 +788,10 @@ def main():
                             help="Skip training and only run evaluation using existing checkpoints")
 
     parser.add_argument("--compute-cross-mo", action="store_true")
+    parser.add_argument("--run-effectiveness", action="store_true",
+                        help="Also run training effectiveness experiments (EXP-1..EXP-6)")
+    parser.add_argument("--effectiveness-exp", type=str, default="all",
+                        choices=["exp1", "exp2", "exp3", "exp5", "exp6", "all"])
     parser.add_argument("--device", type=str, default="auto")
 
     args = parser.parse_args()
@@ -844,6 +848,17 @@ def main():
             compute_and_save_mo_indicators_for_experiment(
                 f"{topology}_{allocation}_{difficulty}", results_root
             )
+
+    if args.run_effectiveness:
+        eff_cmd = [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "run_training_effectiveness.py"),
+            "--exp", args.effectiveness_exp,
+            "--epochs", str(args.epochs),
+            "--out-dir", str(results_root / "training_effectiveness"),
+        ]
+        print(f"[EFF] Running training effectiveness experiments ({args.effectiveness_exp})...", flush=True)
+        run_cmd(eff_cmd)
 
     print(f"\n[FINISHED] OK={len(succeeded)} FAIL={len(failed)}", flush=True)
     if failed:
