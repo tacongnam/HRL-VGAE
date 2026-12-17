@@ -1,5 +1,5 @@
 import numpy as np
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 def normalize_pareto_objectives(
@@ -112,3 +112,98 @@ def compute_hv_normalized(
     ref_max = -np.asarray(ref_point)
     nd = non_dominated_2d_fast(pts_max)
     return compute_hypervolume(nd, ref_max)
+
+
+def compute_additive_epsilon(approx: np.ndarray, ref: np.ndarray) -> float:
+    """Additive epsilon indicator I_eps+(A, B) for minimization objectives."""
+    a = np.asarray(approx, dtype=np.float64)
+    b = np.asarray(ref, dtype=np.float64)
+    if b.size == 0:
+        return 0.0
+    if a.size == 0:
+        return float("inf")
+    if a.ndim == 1:
+        a = a.reshape(1, -1)
+    if b.ndim == 1:
+        b = b.reshape(1, -1)
+    # diff[i, k, j] = a[k, j] - b[i, j]
+    diff = a[None, :, :] - b[:, None, :]
+    max_j = np.max(diff, axis=2)
+    min_a = np.min(max_j, axis=1)
+    return float(np.max(min_a))
+
+
+def compute_eaf(
+    runs: List[np.ndarray],
+    grid_x: Optional[np.ndarray] = None,
+    grid_y: Optional[np.ndarray] = None,
+    n_grid: int = 50,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Empirical Attainment Function alpha_hat(z) over a 2D minimization grid."""
+    if grid_x is None:
+        grid_x = np.linspace(0.0, 1.0, n_grid, dtype=np.float64)
+    if grid_y is None:
+        grid_y = np.linspace(0.0, 1.0, n_grid, dtype=np.float64)
+    if not runs:
+        return grid_x, grid_y, np.zeros((len(grid_x), len(grid_y)), dtype=np.float64)
+
+    gx = grid_x[:, None, None]
+    gy = grid_y[None, :, None]
+    attained_counts = np.zeros((len(grid_x), len(grid_y)), dtype=np.float64)
+    for run_pts in runs:
+        pts = np.asarray(run_pts, dtype=np.float64)
+        if pts.size == 0:
+            continue
+        if pts.ndim == 1:
+            pts = pts.reshape(1, -1)
+        # exists a in A_k : a_0 <= z_0 and a_1 <= z_1
+        cond = (pts[None, None, :, 0] <= gx) & (pts[None, None, :, 1] <= gy)
+        attained_counts += np.any(cond, axis=2).astype(np.float64)
+    return grid_x, grid_y, attained_counts / float(len(runs))
+
+
+def compute_eaf_diff(
+    runs_a: List[np.ndarray],
+    runs_b: List[np.ndarray],
+    grid_x: Optional[np.ndarray] = None,
+    grid_y: Optional[np.ndarray] = None,
+    n_grid: int = 50,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pairwise EAF difference: alpha_hat_A(z) - alpha_hat_B(z)."""
+    gx, gy, eaf_a = compute_eaf(runs_a, grid_x=grid_x, grid_y=grid_y, n_grid=n_grid)
+    _, _, eaf_b = compute_eaf(runs_b, grid_x=gx, grid_y=gy, n_grid=n_grid)
+    return gx, gy, eaf_a - eaf_b
+
+
+def compute_ttt(
+    histories: List[List[Tuple[float, float]]],
+    target: float,
+    max_horizon: float,
+    minimize: bool = True,
+) -> Dict[str, Any]:
+    """Time-to-Target (TTT) from timestamped quality histories [(t, val), ...]."""
+    times = []
+    attained = 0
+    for hist in histories:
+        t_hit = None
+        for t_val, q_val in hist:
+            if (q_val <= target) if minimize else (q_val >= target):
+                t_hit = float(t_val)
+                break
+        if t_hit is not None:
+            attained += 1
+            times.append(t_hit)
+        else:
+            times.append(float(max_horizon))
+    n = len(histories)
+    arr = np.asarray(times, dtype=np.float64)
+    return {
+        "target": float(target),
+        "max_horizon": float(max_horizon),
+        "n_runs": n,
+        "attained_count": attained,
+        "attainment_prob": (attained / n) if n > 0 else 0.0,
+        "times": times,
+        "mean_time": float(np.mean(arr)) if n > 0 else float(max_horizon),
+        "median_time": float(np.median(arr)) if n > 0 else float(max_horizon),
+    }

@@ -17,8 +17,6 @@ from utils import (
     pareto_front,
     compute_hypervolume,
     coverage_metric,
-    spacing_metric,
-    spread_metric,
 )
 from utils.pareto import (
     normalize_ar_cost,
@@ -131,14 +129,9 @@ def _compute_hv(
         )
 
     front_arr = np.array(front_pts, dtype=np.float64) if front_pts else np.empty((0, 2))
-    spacing = spacing_metric(front_arr, normalize=True)
-    spread = spread_metric(front_arr, normalize=True)
 
     metrics_dict = {
         "hypervolume": float(hv),
-        "spacing": float(spacing),
-        "delta": float(spread),
-        "spread": float(spread),
         "hv_min": float(hv_min),
         "r2": float(r2_val),
         "igd_plus": float(igd_plus_val) if igd_plus_val is not None else None,
@@ -194,14 +187,11 @@ def _compute_hv(
     _ensure_parent(out)
     with open(out, "w") as f:
         json.dump(metrics_dict, f, indent=2)
-    print(
-        f"HV={hv:.6f}  Spacing={spacing:.4f}  Delta={spread:.4f}  "
-        f"ref={ref.tolist()}  front_size={len(front_pts)}  saved→{out}"
-    )
+    print(f"HV={hv:.6f} ref={ref.tolist()}  front_size={len(front_pts)}  saved→{out}")
 
 
 def _load_checkpoint(checkpoint: str, cfg: Config, device: torch.device):
-    ckpt = torch.load(checkpoint, map_location=device)
+    ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     arch = ckpt.get("arch_cfg")
     if arch:
         mismatches = [

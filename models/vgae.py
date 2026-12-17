@@ -10,27 +10,50 @@ warnings.filterwarnings(
 )
 
 from torch_geometric.nn import GCNConv
+from torch_geometric.nn.conv.gcn_conv import gcn_norm
 from config import Config
 
 class MNVGAE(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
         d_in, d_h, d_z = cfg.vgae.d_in, cfg.vgae.d_hidden, cfg.vgae.d_latent
-        self.gcn0 = GCNConv(d_in, d_h)
+        self.encoder_type = getattr(cfg.vgae, "encoder_type", "vgae").lower()
+        self.gcn0 = GCNConv(d_in, d_h, normalize=False)
         self.skip = nn.Linear(d_in, d_h, bias=False)
-        self.gcn_mu = GCNConv(d_h, d_z)
-        self.gcn_logvar = GCNConv(d_h, d_z)
+        self.gcn_mu = GCNConv(d_h, d_z, normalize=False)
+        self.gcn_logvar = GCNConv(d_h, d_z, normalize=False)
+        if self.encoder_type == "mlp":
+            self.mlp_hidden = nn.Linear(d_in, d_h)
+            self.mlp_out = nn.Linear(d_h, d_z)
+        self._norm_cache = {}
         self.temporal_enabled = cfg.vgae.temporal
         if self.temporal_enabled:
             self.temporal_cell = nn.GRUCell(2 * d_z, 2 * d_z)
             self._graph_states = {}
 
-    def encode(self, x: torch.Tensor, edge_index: torch.Tensor):
-        h1 = F.relu(self.gcn0(x, edge_index)) + self.skip(x)
-        return self.gcn_mu(h1, edge_index), self.gcn_logvar(h1, edge_index)
+    def _get_norm_edge_index(self, edge_index: torch.Tensor, num_nodes: int, graph_id=None):
+        key = (graph_id, num_nodes, edge_index.size(1), edge_index.device)
+        cached = self._norm_cache.get(key)
+        if cached is not None:
+            return cached
+        with torch.inference_mode(False):
+            with torch.no_grad():
+                ei_clean = edge_index.detach().clone()
+                norm_ei, norm_ew = gcn_norm(ei_clean, num_nodes=num_nodes, add_self_loops=True)
+        self._norm_cache[key] = (norm_ei, norm_ew)
+        return norm_ei, norm_ew
+
+    def encode(self, x: torch.Tensor, edge_index: torch.Tensor, graph_id=None):
+        if self.encoder_type == "mlp":
+            h1 = F.relu(self.mlp_hidden(x)) + self.skip(x)
+            mu = self.mlp_out(h1)
+            return mu, torch.zeros_like(mu)
+        norm_ei, norm_ew = self._get_norm_edge_index(edge_index, x.size(0), graph_id=graph_id)
+        h1 = F.relu(self.gcn0(x, norm_ei, norm_ew)) + self.skip(x)
+        return self.gcn_mu(h1, norm_ei, norm_ew), self.gcn_logvar(h1, norm_ei, norm_ew)
 
     def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-        if self.training:
+        if self.encoder_type == "vgae" and self.training:
             return mu + torch.exp(0.5 * logvar) * torch.randn_like(mu)
         return mu
 
@@ -48,7 +71,7 @@ class MNVGAE(nn.Module):
         graph_id=None,
         update_temporal: bool = True,
     ):
-        mu, logvar = self.encode(x, edge_index)
+        mu, logvar = self.encode(x, edge_index, graph_id=graph_id)
         z_nodes = self.reparameterize(mu, logvar)
         z_global = torch.cat([z_nodes.mean(dim=0), z_nodes.max(dim=0).values], dim=-1)
 
@@ -64,4 +87,6 @@ class MNVGAE(nn.Module):
         return z_nodes, z_global, mu, logvar
 
     def kl_loss(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+        if self.encoder_type != "vgae":
+            return mu.new_zeros(())
         return -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())

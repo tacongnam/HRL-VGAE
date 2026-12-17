@@ -343,12 +343,6 @@ def plot_pareto_front(pareto_json: str, out_dir: str, hv_json: str = ""):
         parts = []
         if hv is not None:
             parts.append(f"HV = {hv:.4f}")
-        spacing = hv_data.get("spacing")
-        spread = hv_data.get("spread")
-        if spacing is not None:
-            parts.append(f"Spacing = {spacing:.4f}")
-        if spread is not None:
-            parts.append(f"Spread = {spread:.4f}")
         if ref_acc is not None and ref_cost is not None:
             parts.append(f"ref = ({ref_acc:.3f}, {ref_cost:.1f})")
         if parts:
@@ -410,8 +404,6 @@ def plot_metrics_card(hv_json: str = "", summary_json: str = "", out_dir: str = 
         hv = load_json(hv_json)
         metrics = {
             "Hypervolume": hv.get("hypervolume"),
-            "Spacing": hv.get("spacing"),
-            "Spread (Δ)": hv.get("spread", hv.get("delta")),
             "Front size": len(hv.get("pareto_front") or []),
         }
         if hv.get("hv_min") is not None:

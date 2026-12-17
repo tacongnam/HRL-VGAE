@@ -211,70 +211,29 @@ def load_experiment_records(results_root: Path, logs_root: Optional[Path] = None
     if not results_root.is_dir():
         return records
     for exp_dir in sorted(p for p in results_root.iterdir() if p.is_dir()):
-        m_path = exp_dir / "manifest.json"
         s_path = exp_dir / "summary.json"
-        scr_path = exp_dir / "screen_ar_cost.json"
-        hv_path = exp_dir / "hv_result.json"
-        pf_path = exp_dir / "pareto_front.json"
-        if not m_path.is_file() and not s_path.is_file():
+        if not s_path.is_file():
             continue
-        mdata = _safe_read_json(m_path, {}) if m_path.is_file() else {}
-        sdata = _safe_read_json(s_path, {}) if s_path.is_file() else {}
-        ec = mdata.get("effective_config") or {}
-        ep_tests = sdata.get("episode_tests") or {}
-        sel = sdata.get("selected_for_pareto") or ep_tests.get("selected_for_pareto") or {}
-        s_metrics = sdata.get("metrics") or ep_tests.get("metrics") or {}
-        m_metrics = mdata.get("metrics") or {}
+        sdata = _safe_read_json(s_path, {})
+        ec = sdata.get("effective_config") or {}
+        s_metrics = sdata.get("metrics") or {}
 
-        scr_rows = _safe_read_json(scr_path, []) if scr_path.is_file() else []
-        ep_ars = [_finite_or_none(r.get("acc_ratio")) for r in scr_rows]
-        ep_costs = [_finite_or_none(r.get("deploy_cost")) for r in scr_rows]
-        ep_cpa: List[Optional[float]] = []
-        zero_acc_count = 0
-        for r in scr_rows:
-            acc = int(r.get("accepted") or 0)
-            dc = _finite_or_none(r.get("deploy_cost"))
-            if acc > 0 and dc is not None:
-                ep_cpa.append(dc / acc)
-            else:
-                zero_acc_count += 1
-                ep_cpa.append(None)
-
-        ar_stat = summarize_samples(ep_ars)
-        cpa_stat = summarize_samples(ep_cpa)
-        cost_stat = summarize_samples(ep_costs)
-
-        exp_id = mdata.get("experiment_id") or sdata.get("experiment") or exp_dir.name
+        exp_id = sdata.get("experiment") or exp_dir.name
         ablation = ec.get("ablation") or sdata.get("ablation") or "HRL-VGAE"
         base_instance = ec.get("base_instance") or "_".join(exp_dir.name.split("_")[:3])
         parts = base_instance.split("_")
         topo = ec.get("topology") or (parts[0] if len(parts) >= 1 else "")
         alloc = ec.get("allocation") or (parts[1] if len(parts) >= 2 else "")
         diff = ec.get("difficulty") or (parts[2] if len(parts) >= 3 else "")
-        seed = ec.get("seed")
-        if seed is None:
-            seed = 42
+        seed = ec.get("seed") if ec.get("seed") is not None else 42
 
-        hv_data = _safe_read_json(hv_path, {}) if hv_path.is_file() else {}
-        ref_used = hv_data.get("ref_front_used", False)
-        igd_val = _finite_or_none(s_metrics.get("igd_plus"))
-        if igd_val is None and ref_used:
-            igd_val = _finite_or_none(hv_data.get("igd_plus"))
-        if igd_val is None:
-            igd_val = _finite_or_none(m_metrics.get("igd_plus"))
-
-        csv_path = (logs_root / f"{exp_id}.csv") if logs_root is not None else None
         metrics = {
-            "mean_ar": ar_stat["mean"] if ar_stat["mean"] is not None else _finite_or_none(m_metrics.get("mean_ar")),
-            "mean_cost_per_acc": cpa_stat["mean"],
-            "mean_deploy_cost": cost_stat["mean"] if cost_stat["mean"] is not None else _finite_or_none(m_metrics.get("mean_deploy_cost")),
-            "hypervolume": _finite_or_none(s_metrics.get("hypervolume")) if s_metrics.get("hypervolume") is not None else _finite_or_none(hv_data.get("hypervolume")),
-            "hv_normalized": _finite_or_none(s_metrics.get("hv_normalized")) if s_metrics.get("hv_normalized") is not None else _finite_or_none(m_metrics.get("hv_normalized")),
-            "r2": _finite_or_none(s_metrics.get("r2")) if s_metrics.get("r2") is not None else _finite_or_none(m_metrics.get("r2")),
-            "igd_plus": igd_val,
-            "spacing": _finite_or_none(s_metrics.get("spacing")),
-            "spread": _finite_or_none(s_metrics.get("spread")),
-            "duration_sec": _finite_or_none(mdata.get("duration_sec")),
+            "mean_ar": _finite_or_none(s_metrics.get("mean_ar")),
+            "mean_deploy_cost": _finite_or_none(s_metrics.get("mean_deploy_cost")),
+            "hypervolume": _finite_or_none(s_metrics.get("hypervolume")),
+            "hv_normalized": _finite_or_none(s_metrics.get("hv_normalized")),
+            "r2": _finite_or_none(s_metrics.get("r2")),
+            "igd_plus": _finite_or_none(s_metrics.get("igd_plus")),
         }
         records.append({
             "experiment_id": exp_id,
@@ -286,20 +245,10 @@ def load_experiment_records(results_root: Path, logs_root: Optional[Path] = None
             "ablation": ablation,
             "seed": int(seed),
             "test_seed": ec.get("test_seed"),
-            "status": mdata.get("status") or ("completed" if s_path.is_file() and pf_path.is_file() else "incomplete"),
-            "has_manifest": m_path.is_file(),
-            "config_fingerprint": mdata.get("config_fingerprint"),
-            "checkpoint": mdata.get("eval_checkpoint") or mdata.get("checkpoint"),
-            "pareto_episode": ec.get("pareto_episode") or (Path(sel["path"]).name if sel.get("path") else ""),
-            "test_episodes": [Path(p).name for p in (mdata.get("test_episodes") or [r.get("path", "") for r in scr_rows if r.get("path")])],
-            "normalization_scope": s_metrics.get("normalization_scope"),
-            "cost_min_used": _finite_or_none(s_metrics.get("cost_min_used")),
-            "cost_max_used": _finite_or_none(s_metrics.get("cost_max_used")),
-            "zero_accepted_episodes": zero_acc_count,
-            "episode_variance": {"ar": ar_stat, "cost_per_acc": cpa_stat, "deploy_cost": cost_stat},
-            "pareto_front_path": str(pf_path) if pf_path.is_file() else None,
-            "hv_result_path": str(hv_path) if hv_path.is_file() else None,
-            "log_csv_path": str(csv_path) if (csv_path is not None and csv_path.is_file()) else None,
+            "status": sdata.get("status") or "incomplete",
+            "config_fingerprint": sdata.get("config_fingerprint"),
+            "pareto_episode": ec.get("pareto_episode", ""),
+            "reference_point": s_metrics.get("reference_point"),
             "metrics": metrics,
         })
     return records
@@ -503,3 +452,113 @@ def export_markdown_report(
         for r in comparative["incomplete_runs"]:
             lines.append(f"- `{r['experiment_id']}` ({r['ablation']}, seed={r['seed']}): `{r['status']}`")
     out_md.write_text("\n".join(lines) + "\n")
+
+
+def descriptive_stats(values: Sequence[float]) -> Dict[str, float]:
+    """Compute mean, median, std, min, max, and IQR for a sample."""
+    arr = np.asarray([v for v in values if v is not None and np.isfinite(v)], dtype=np.float64)
+    if arr.size == 0:
+        return {"n": 0, "mean": float("nan"), "median": float("nan"), "std": float("nan"),
+                "min": float("nan"), "max": float("nan"), "iqr": float("nan")}
+    q75, q25 = np.percentile(arr, [75, 25])
+    return {
+        "n": int(arr.size),
+        "mean": float(np.mean(arr)),
+        "median": float(np.median(arr)),
+        "std": float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0,
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+        "iqr": float(q75 - q25),
+    }
+
+
+def bootstrap_ci(
+    values: Sequence[float],
+    confidence: float = 0.95,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> Tuple[float, float, float]:
+    """Percentile bootstrap confidence interval for the sample mean."""
+    arr = np.asarray([v for v in values if v is not None and np.isfinite(v)], dtype=np.float64)
+    if arr.size == 0:
+        return float("nan"), float("nan"), float("nan")
+    mean_val = float(np.mean(arr))
+    if arr.size == 1:
+        return mean_val, mean_val, mean_val
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, arr.size, size=(n_boot, arr.size))
+    boot_means = np.mean(arr[idx], axis=1)
+    alpha = 1.0 - confidence
+    lo, hi = np.percentile(boot_means, [100.0 * alpha / 2.0, 100.0 * (1.0 - alpha / 2.0)])
+    return mean_val, float(lo), float(hi)
+
+
+def holm_correction(p_values: Sequence[float]) -> List[float]:
+    """Holm-Bonferroni step-down adjusted p-values."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = np.argsort(p_values)
+    adjusted = np.empty(m, dtype=np.float64)
+    prev = 0.0
+    for rank, idx in enumerate(order):
+        adj = min(1.0, float(p_values[idx]) * (m - rank))
+        adj = max(prev, adj)
+        adjusted[idx] = adj
+        prev = adj
+    return adjusted.tolist()
+
+
+def _wilcoxon_signed_rank(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
+    """Two-sided Wilcoxon signed-rank test (normal approximation, zero-diff excluded)."""
+    diff = x - y
+    diff = diff[diff != 0.0]
+    n = len(diff)
+    if n == 0:
+        return 0.0, 1.0
+    abs_diff = np.abs(diff)
+    order = np.argsort(abs_diff)
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and abs_diff[order[j + 1]] == abs_diff[order[i]]:
+            j += 1
+        avg_rank = 0.5 * (i + j) + 1.0
+        ranks[order[i : j + 1]] = avg_rank
+        i = j + 1
+    w_plus = float(np.sum(ranks[diff > 0]))
+    w_minus = float(np.sum(ranks[diff < 0]))
+    stat = min(w_plus, w_minus)
+    mean_w = n * (n + 1) / 4.0
+    std_w = math.sqrt(n * (n + 1) * (2 * n + 1) / 24.0)
+    if std_w <= 0.0:
+        return stat, 1.0
+    z = (stat - mean_w) / std_w
+    p = math.erfc(abs(z) / math.sqrt(2.0))
+    return stat, float(min(1.0, max(0.0, p)))
+
+
+def wilcoxon_holm_pairwise(
+    samples_by_method: Dict[str, Sequence[float]],
+    reference_method: str,
+) -> List[Dict[str, Any]]:
+    """Paired Wilcoxon signed-rank tests against reference_method with Holm correction."""
+    ref = np.asarray(samples_by_method[reference_method], dtype=np.float64)
+    results = []
+    raw_p = []
+    for method, vals in samples_by_method.items():
+        if method == reference_method:
+            continue
+        other = np.asarray(vals, dtype=np.float64)
+        n = min(len(ref), len(other))
+        if n == 0 or np.allclose(ref[:n], other[:n]):
+            stat, p = 0.0, 1.0
+        else:
+            stat, p = _wilcoxon_signed_rank(ref[:n], other[:n])
+        results.append({"method": method, "n_pairs": int(n), "statistic": float(stat), "p_raw": float(p)})
+        raw_p.append(float(p))
+    adj_p = holm_correction(raw_p)
+    for res, ap in zip(results, adj_p):
+        res["p_holm"] = ap
+    return results

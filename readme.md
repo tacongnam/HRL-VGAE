@@ -94,7 +94,7 @@ Performs the full evaluation pipeline per testcase:
 python run_kaggle_experiments.py
 
 # Single experiment
-python run_kaggle_experiments.py --topology nsf --allocation centers --difficulty hard
+python run_kaggle_experiments.py --topology nsf --distribution centers --difficulty hard
 
 # Specific ablation mode
 python run_kaggle_experiments.py --ablation GreedyLowLevel --topology nsf

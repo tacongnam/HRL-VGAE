@@ -58,8 +58,8 @@ def _runtime_env_meta(device: torch.device, seed: int, deterministic: bool) -> d
         "seed": int(seed),
         "deterministic": bool(deterministic),
         "python_version": sys.version.split()[0],
-        "torch_version": torch.__version__,
-        "cuda_version": torch.version.cuda,
+        "torch_version": str(torch.__version__),
+        "cuda_version": str(torch.version.cuda) if torch.version.cuda is not None else None,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
     }
@@ -85,7 +85,7 @@ def encode_graph(vgae, env, device, cfg=None, update_temporal=True, t=None):
         logvar = torch.zeros(n, d_z, device=device)
         return z_nodes, z_global, x, ei, mu, logvar
     vgae.eval()
-    with torch.inference_mode():
+    with torch.no_grad():
         z_nodes, z_global, mu, logvar = vgae(x, ei, graph_id=env.topology_id, update_temporal=update_temporal)
     return z_nodes.detach(), z_global.detach(), x, ei, mu, logvar
 
@@ -144,7 +144,7 @@ def _validate_ckpt_arch(ckpt: dict, cfg: Config, *, check_rl: bool = True):
 
 
 def load_pretrained_vgae(vgae: MNVGAE, checkpoint_path: str, device: torch.device, cfg: Config = None) -> optim.Optimizer | None:
-    ckpt = torch.load(checkpoint_path, map_location=device)
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     if cfg is not None:
         _validate_ckpt_arch(ckpt, cfg, check_rl=False)
     state = ckpt.get("vgae", ckpt)
@@ -229,7 +229,7 @@ def run_episode(
             vgae_loss_acc += v_loss.item()
             vgae_updates += 1
             vgae.eval()
-            with torch.inference_mode():
+            with torch.no_grad():
                 z_nodes, z_global, mu, logvar = vgae(
                     x, ei, graph_id=env.topology_id, update_temporal=True
                 )
@@ -574,7 +574,7 @@ def main():
 
     ll_frozen = False
     if args.ll_checkpoint:
-        _ckpt = torch.load(args.ll_checkpoint, map_location=device)
+        _ckpt = torch.load(args.ll_checkpoint, map_location=device, weights_only=False)
         _validate_ckpt_arch(_ckpt, cfg, check_rl=True)
         ll_agent.q_net.load_state_dict(_ckpt["ll_q"])
         ll_agent.target_net.load_state_dict(_ckpt["ll_q"])
@@ -595,7 +595,7 @@ def main():
     eps_decay_per_ep = (cfg.qnet.eps_end / cfg.qnet.eps_start) ** (1.0 / max(1, decay_episodes))
 
     if args.resume_train and os.path.isfile(args.checkpoint):
-        _rckpt = torch.load(args.checkpoint, map_location=device)
+        _rckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
         _validate_ckpt_arch(_rckpt, cfg, check_rl=True)
         vgae_state = _rckpt["vgae"]
         if not cfg.vgae.temporal:

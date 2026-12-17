@@ -39,6 +39,7 @@ class VGAEConfig:
     train_every_steps: int = 20
     temporal: bool = False
     temporal_hidden: int = 64
+    encoder_type: str = "vgae"  # "vgae", "gcn", "mlp"
 
 
 @dataclass

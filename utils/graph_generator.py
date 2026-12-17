@@ -149,49 +149,56 @@ def generate_sfc_requests(
 
 
 def get_node_features(G: nx.Graph, cfg: Config, t: float = 0.0) -> np.ndarray:
-    nc = cfg.network
     adj = G._adj
-    nodes = sorted(G.nodes())
-    n_nodes = max(1, len(nodes) - 1)
-    server_nodes = [u for u in nodes if G.nodes[u].get("is_function_node", False)]
-    cpu_totals = [float(G.nodes[u].get("cpu_total", 0.0)) for u in nodes]
-    cpu_max = max(cpu_totals) if cpu_totals else 0.0
-    proc_max = max((float(G.nodes[u].get("proc_delay", 0.0)) for u in server_nodes), default=0.0)
-    cost_max = max((float(G.nodes[u].get("cost_cpu", 0.0)) for u in server_nodes), default=0.0)
-    feats = []
-    for u in nodes:
-        nd = G.nodes[u]
-        cpu_total = float(nd.get("cpu_total", 0.0))
-        cpu_free = _query_sparse(nd.get("_cpu_times", [0.0]), nd.get("_cpu_values", [cpu_total]), float(t))
-        cpu_util = 1.0 - cpu_free / cpu_total if cpu_total > 0 else 0.0
-        is_fn = float(nd.get("is_function_node", False))
-        nbrs = adj[u]
-        avg_bw_util = 0.0
-        if nbrs:
+    d_in = cfg.vgae.d_in
+    cache_key = (G.number_of_nodes(), G.number_of_edges(), d_in)
+    cache = G.graph.get("_static_node_feat_cache")
+    if cache is None or cache[0] != cache_key:
+        nodes = sorted(G.nodes())
+        n_count = len(nodes)
+        n_nodes = max(1, n_count - 1)
+        nodes_data = G.nodes
+        server_nodes = [u for u in nodes if nodes_data[u].get("is_function_node", False)]
+        cpu_totals = [float(nodes_data[u].get("cpu_total", 0.0)) for u in nodes]
+        cpu_max = max(cpu_totals) if cpu_totals else 0.0
+        proc_max = max((float(nodes_data[u].get("proc_delay", 0.0)) for u in server_nodes), default=0.0)
+        cost_max = max((float(nodes_data[u].get("cost_cpu", 0.0)) for u in server_nodes), default=0.0)
+
+        static_feats = np.zeros((n_count, d_in), dtype=np.float32)
+        node_meta = []
+        for idx, u in enumerate(nodes):
+            nd = nodes_data[u]
+            cpu_total = float(nd.get("cpu_total", 0.0))
+            is_fn = float(nd.get("is_function_node", False))
+            if d_in > 2:
+                static_feats[idx, 2] = cpu_total / cpu_max if cpu_max > 1e-12 else 0.0
+            if d_in > 3:
+                static_feats[idx, 3] = is_fn
+            if d_in > 5:
+                static_feats[idx, 5] = G.degree(u) / n_nodes
+            if d_in > 6:
+                static_feats[idx, 6] = (float(nd.get("proc_delay", 0.0)) / proc_max) if (is_fn > 0.5 and proc_max > 1e-12) else 0.0
+            if d_in > 7:
+                static_feats[idx, 7] = (float(nd.get("cost_cpu", 0.0)) / cost_max) if (is_fn > 0.5 and cost_max > 1e-12) else 0.0
+            nbr_edges = list(adj[u].values())
+            node_meta.append((nd, cpu_total, nbr_edges))
+        cache = (cache_key, static_feats, node_meta, cpu_max)
+        G.graph["_static_node_feat_cache"] = cache
+
+    _, static_feats, node_meta, cpu_max = cache
+    out = static_feats.copy()
+    tf = float(t)
+    inv_cpu_max = (1.0 / cpu_max) if cpu_max > 1e-12 else 0.0
+    for idx, (nd, cpu_total, nbr_edges) in enumerate(node_meta):
+        cpu_free = _query_sparse(nd.get("_cpu_times", [0.0]), nd.get("_cpu_values", [cpu_total]), tf)
+        out[idx, 0] = 1.0 - cpu_free / cpu_total if cpu_total > 0 else 0.0
+        out[idx, 1] = cpu_free * inv_cpu_max
+        if nbr_edges:
             util_sum = 0.0
-            for e in nbrs.values():
+            for e in nbr_edges:
                 bw_total = float(e.get("bw_total", 0.0))
-                bw_free = _query_sparse(e.get("_bw_times", [0.0]), e.get("_bw_values", [bw_total]), float(t))
                 if bw_total > 0:
+                    bw_free = _query_sparse(e.get("_bw_times", [0.0]), e.get("_bw_values", [bw_total]), tf)
                     util_sum += 1.0 - bw_free / bw_total
-            avg_bw_util = util_sum / len(nbrs)
-        degree_norm = G.degree(u) / n_nodes
-        cpu_free_norm = cpu_free / cpu_max if cpu_max > 1e-12 else 0.0
-        cpu_total_norm = cpu_total / cpu_max if cpu_max > 1e-12 else 0.0
-        proc_delay_norm = (float(nd.get("proc_delay", 0.0)) / proc_max) if (is_fn > 0.5 and proc_max > 1e-12) else 0.0
-        cost_cpu_norm = (float(nd.get("cost_cpu", 0.0)) / cost_max) if (is_fn > 0.5 and cost_max > 1e-12) else 0.0
-        feat = [
-            cpu_util,
-            cpu_free_norm,
-            cpu_total_norm,
-            is_fn,
-            avg_bw_util,
-            degree_norm,
-            proc_delay_norm,
-            cost_cpu_norm,
-        ]
-        pad = cfg.vgae.d_in - len(feat)
-        if pad > 0:
-            feat.extend([0.0] * pad)
-        feats.append(feat[: cfg.vgae.d_in])
-        return np.array(feats, dtype=np.float32)
+            out[idx, 4] = util_sum / len(nbr_edges)
+    return out
