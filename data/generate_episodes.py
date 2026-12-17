@@ -16,12 +16,7 @@ python data/generate_episodes.py \\
     --seed 42 \\
     --out-dir data/episodes/nsf_centers/train
 
-python data/generate_episodes.py \\
-    --topology data/topologies/nsf_centers.json \\
-    --num-episodes 20 \\
-    --sim-duration 500 \\
-    --seed 100 \\
-    --out-dir data/episodes/nsf_centers/test
+python data/generate_episodes.py --topology data/testcase/nsf_urban_hard.json --num-episodes 10 --sim-duration 50 --seed 42 --out-dir data/test/nsf/urban/hard
 
 Determinism guarantee
 ---------------------
