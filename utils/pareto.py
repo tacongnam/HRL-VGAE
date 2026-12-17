@@ -376,7 +376,7 @@ class ParetoScalarizer:
             "controller": self.controller.state_dict(),
         }
 
-    def load_state_dict(self, state: Dict[str, Any]) -> None:
+    def load_state_dict(self, state: Dict[str, Any], *, override_mode: Optional[str] = None,) -> None:
         self.utopia_accept = float(state.get("utopia_accept", self.utopia_accept))
         self.utopia_cost = float(state.get("utopia_cost", self.utopia_cost))
         self.nadir_accept = float(state.get("nadir_accept", self.nadir_accept))
@@ -384,7 +384,12 @@ class ParetoScalarizer:
         self._rho = float(state.get("rho", self._rho))
         self._eps = float(state.get("eps", self._eps))
         if "controller" in state:
-            self.controller.load_state_dict(state["controller"])
+            self.controller.load_state_dict(
+                state["controller"],
+                override_mode=override_mode,
+            )
+        elif override_mode is not None:
+            self.controller.mode = override_mode
 
 
 def pareto_front(points: List[Tuple[float, float]]) -> List[Tuple[float, float]]:

@@ -1,15 +1,15 @@
 import argparse
+import csv as _csv
 import os
+import random
 import sys
+import time
+import warnings
 from pathlib import Path
 
 _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-import random
-import sys
-import time
-import warnings
 
 warnings.filterwarnings(
     "ignore",
@@ -38,17 +38,21 @@ from utils import (
     total_deploy_cost,
 )
 
+DEFAULT_SEED = 42
+DEFAULT_ARCHIVE_SIZE = 200
+DEFAULT_LOG_DIR = "runs"
 
-def set_seeds(seed: int, deterministic: bool = False):
+
+def set_seeds(seed: int = DEFAULT_SEED):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    if deterministic:
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-        torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+def _auto_device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def _atomic_torch_save(payload: dict, path: str):
@@ -60,25 +64,15 @@ def _atomic_torch_save(payload: dict, path: str):
     os.replace(tmp_path, path)
 
 
-def _runtime_env_meta(device: torch.device, seed: int, deterministic: bool) -> dict:
+def _runtime_env_meta(device: torch.device, seed: int) -> dict:
     return {
         "seed": int(seed),
-        "deterministic": bool(deterministic),
         "python_version": sys.version.split()[0],
         "torch_version": str(torch.__version__),
         "cuda_version": str(torch.version.cuda) if torch.version.cuda is not None else None,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
     }
-
-
-def _resolve_device(device_arg: str) -> torch.device:
-    if device_arg == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device_arg.startswith("cuda") and not torch.cuda.is_available():
-        print(f"[WARN] --device={device_arg} requested but CUDA unavailable; falling back to cpu", flush=True)
-        return torch.device("cpu")
-    return torch.device(device_arg)
 
 
 def encode_graph(vgae, env, device, cfg=None, update_temporal=True, t=None):
@@ -140,8 +134,12 @@ def _validate_ckpt_arch(ckpt: dict, cfg: Config, *, check_rl: bool = True):
     if arch:
         checks = [("d_in", cfg.vgae.d_in), ("d_latent", cfg.vgae.d_latent)]
         if check_rl:
-            checks.extend([("d_sfc", cfg.qnet.d_sfc), ("d_vnf", cfg.qnet.d_vnf),
-                           ("d_hl_input", cfg.d_hl_input), ("d_ll_input", cfg.d_ll_input)])
+            checks.extend([
+                ("d_sfc", cfg.qnet.d_sfc),
+                ("d_vnf", cfg.qnet.d_vnf),
+                ("d_hl_input", cfg.d_hl_input),
+                ("d_ll_input", cfg.d_ll_input),
+            ])
         mismatches = [f"{k}: ckpt={arch[k]} != cfg={v}" for k, v in checks if k in arch and arch[k] != v]
         if mismatches:
             raise ValueError(f"Incompatible checkpoint architecture ({', '.join(mismatches)})")
@@ -197,7 +195,6 @@ def run_episode(
     if vgae is not None:
         vgae.reset_temporal_state(env.topology_id)
 
-    # Warm-start from current controller weight (never sample discrete bins).
     w_accept, w_cost = (
         (float(fixed_weight[0]), float(fixed_weight[1]))
         if fixed_weight is not None
@@ -206,14 +203,12 @@ def run_episode(
     init_w_accept, init_w_cost = w_accept, w_cost
     pareto_w = torch.tensor([w_accept, w_cost], dtype=torch.float32, device=device)
 
-    # Window tracking for optional inference-time online adaptation
     win_accepted = 0
     win_attempted = 0
     win_cost = 0.0
     window_logs = []
 
     z_nodes, z_global, x, ei, mu, logvar = encode_graph(vgae, env, device, cfg)
-    graph_dirty = False
     z_nodes_cpu = z_nodes.cpu() if train else None
 
     while not done:
@@ -222,12 +217,14 @@ def run_episode(
             if not done:
                 z_nodes, z_global, x, ei, mu, logvar = encode_graph(vgae, env, device, cfg)
                 z_nodes_cpu = z_nodes.cpu() if train else None
-                graph_dirty = False
             continue
 
-        if (train and vgae_optimizer is not None
-                and sfc_vgae_count >= cfg.vgae.train_every_steps
-                and cfg.train.ablation_mode != "HRL-noVGAE"):
+        if (
+            train
+            and vgae_optimizer is not None
+            and sfc_vgae_count >= cfg.vgae.train_every_steps
+            and cfg.train.ablation_mode != "HRL-noVGAE"
+        ):
             vgae_optimizer.zero_grad(set_to_none=True)
             vgae.train()
             _is_pretrained = not any(
@@ -262,7 +259,6 @@ def run_episode(
             if not done:
                 z_nodes, z_global, x, ei, mu, logvar = encode_graph(vgae, env, device, cfg)
                 z_nodes_cpu = z_nodes.cpu() if train else None
-                graph_dirty = False
             continue
 
         pre_sfc_state = (z_nodes, z_global, z_nodes_cpu, x, ei)
@@ -369,24 +365,19 @@ def run_episode(
         if embedding_failed:
             env.remove_sfc_from_queue(selected_sfc)
             env.reject_sfc(selected_sfc, partial_allocations)
-
             if partial_allocations:
                 z_nodes, z_global, z_nodes_cpu, x, ei = pre_sfc_state
-            graph_dirty = False
-
             hl_reward_vec = failure_vec.copy()
             r_H = scalarizer.scalarize(float(failure_vec[0]), float(failure_vec[1]), w_accept, w_cost)
-
             if train and ll_records:
                 ll_fail_vec = failure_vec / max(1, len(ll_records))
                 for rec in ll_records:
                     ll_agent.store_transition(rec["state"], None, ll_fail_vec, 1.0)
-
         else:
             deploy_cost = total_deploy_cost(env.G, partial_allocations, cfg)
             env.commit_sfc(selected_sfc, partial_allocations, deploy_cost=deploy_cost)
             env.remove_sfc_from_queue(selected_sfc)
-            graph_dirty, sfc_vgae_count = True, sfc_vgae_count + 1
+            sfc_vgae_count += 1
 
             z_nodes, z_global, x, ei, _, _ = encode_graph(
                 vgae, env, device, cfg, update_temporal=False
@@ -439,9 +430,7 @@ def run_episode(
             if train:
                 for k, cur_rec in enumerate(ll_records):
                     is_term = k == len(ll_records) - 1
-                    r_vec = _build_reward_vec_2obj(
-                        cur_rec["r_quality"], r_cost_c
-                    )
+                    r_vec = _build_reward_vec_2obj(cur_rec["r_quality"], r_cost_c)
                     next_s = (
                         None
                         if is_term
@@ -535,7 +524,6 @@ def run_episode(
             if not done:
                 z_nodes, z_global, x, ei, _mu, _logvar = encode_graph(vgae, env, device, cfg)
                 z_nodes_cpu = z_nodes.cpu() if train else None
-                graph_dirty = False
 
     if (not train) and online_adaptation and (fixed_weight is None) and win_attempted > 0:
         win_ar = win_accepted / win_attempted
@@ -596,6 +584,7 @@ def run_episode(
         "generated_requests": int(generated_requests),
         "attempted_requests": int(env.total_attempted),
         "accepted": env.accepted, "rejected": env.rejected,
+        "expired": int(getattr(env, "expired", 0)),
         "vgae_loss": vgae_loss_acc / max(1, vgae_updates),
         "hl_loss": hl_loss_acc / max(1, hl_updates),
         "ll_loss": ll_loss_acc / max(1, ll_updates),
@@ -614,16 +603,19 @@ def run_episode(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--train-dir", type=str, default="data/train")
+    parser.add_argument("--train-file", type=str, default="")
+    parser.add_argument("--val-dir", type=str, default="")
+    parser.add_argument("--val-file", type=str, default="")
     parser.add_argument("--checkpoint", type=str, default="vgae_hrl_ql_checkpoint.pt")
-    parser.add_argument("--log-dir", type=str, default="runs")
+    parser.add_argument("--pretrained-vgae", type=str, default="")
+    parser.add_argument("--ll-checkpoint", type=str, default="")
     parser.add_argument("--csv", type=str, default="training_log.csv")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--passes-per-file", type=int, default=1)
     parser.add_argument("--warmup-epochs", type=int, default=2)
+    parser.add_argument("--resume-train", action="store_true")
+    parser.add_argument("--save-replay-buffer", action="store_true")
     parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--archive-size", type=int, default=200)
-    parser.add_argument("--train-file", type=str, default="")
-    parser.add_argument("--pretrained-vgae", type=str, default="")
     parser.add_argument(
         "--ablation",
         type=str,
@@ -636,76 +628,63 @@ def main():
             "HRL-VGAE", "HRL-noVGAE", "HRL-MLP", "HRL-noGRU", "HRL-noPref",
         ],
     )
-    parser.add_argument("--ll-checkpoint", type=str, default="")
-    parser.add_argument("--resume-train", action="store_true")
-    parser.add_argument("--save-replay-buffer", action="store_true")
-    parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--deterministic", action="store_true")
-    parser.add_argument("--val-file", type=str, default="")
-    parser.add_argument("--val-dir", type=str, default="")
-    parser.add_argument("--best-checkpoint", type=str, default="")
-    parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
         "--controller-mode",
         type=str,
-        default="operational_feedback",
-        choices=["operational_feedback", "ar_only", "fixed", "random_continuous"],
+        default="adaptive",
+        choices=["adaptive", "target_feedback", "operational_feedback", "ar_only", "fixed", "random_continuous"],
     )
+    parser.add_argument("--random-pref-prob", type=float, default=0.5)
     parser.add_argument("--target-ar", type=float, default=None)
     parser.add_argument("--cost-budget", type=float, default=None)
     parser.add_argument("--alpha-w", type=float, default=0.05)
     parser.add_argument("--lambda-cost", type=float, default=1.0)
     parser.add_argument("--deadband", type=float, default=0.05)
-    parser.add_argument("--s-ar", type=float, default=None)
-    parser.add_argument("--s-c", type=float, default=None)
     parser.add_argument("--chebyshev-rho", type=float, default=0.05)
     parser.add_argument("--temporal", action="store_true")
     parser.add_argument("--no-gru", action="store_true")
     parser.add_argument("--encoder-type", type=str, default="vgae", choices=["vgae", "gcn", "mlp"])
     parser.add_argument("--no-pref-state", action="store_true")
-    parser.add_argument("--weight-history-csv", type=str, default="")
     args = parser.parse_args()
 
     cfg = Config()
     cfg.train.ablation_mode = args.ablation
-    if args.ablation == "HRL-MLP":
-        cfg.vgae.encoder_type = "mlp"
-    else:
-        cfg.vgae.encoder_type = args.encoder_type
+    cfg.train.seed = DEFAULT_SEED
+    cfg.train.random_pref_prob = float(np.clip(args.random_pref_prob, 0.0, 1.0))
+    cfg.vgae.encoder_type = "mlp" if args.ablation == "HRL-MLP" else args.encoder_type
     if args.ablation == "HRL-noGRU" or args.no_gru:
         cfg.vgae.temporal = False
     elif args.temporal:
         cfg.vgae.temporal = True
     if args.ablation == "HRL-noPref" or args.no_pref_state:
         cfg.train.use_preference_in_state = False
+
     cfg.pareto.controller_mode = args.controller_mode
     cfg.pareto.target_ar = args.target_ar
     cfg.pareto.cost_budget = args.cost_budget
     cfg.pareto.alpha_w = float(args.alpha_w)
     cfg.pareto.lambda_cost = float(args.lambda_cost)
     cfg.pareto.deadband = float(args.deadband)
-    cfg.pareto.s_ar = args.s_ar
-    cfg.pareto.s_c = args.s_c
     cfg.pareto.chebyshev_rho = float(args.chebyshev_rho)
-    if args.seed is not None:
-        cfg.train.seed = int(args.seed)
-    set_seeds(cfg.train.seed, deterministic=args.deterministic)
-    device = _resolve_device(args.device)
-    env_meta = _runtime_env_meta(device, cfg.train.seed, args.deterministic)
+
+    set_seeds(DEFAULT_SEED)
+    device = _auto_device()
+    env_meta = _runtime_env_meta(device, DEFAULT_SEED)
 
     train_paths = [args.train_file] if args.train_file else discover_episodes(args.train_dir)
     if not train_paths:
         raise FileNotFoundError("No training files found.")
     val_paths = [args.val_file] if args.val_file else (discover_episodes(args.val_dir) if args.val_dir else [])
-    best_ckpt_path = args.best_checkpoint
-    if val_paths and not best_ckpt_path:
+    best_ckpt_path = ""
+    if val_paths:
         root, ext = os.path.splitext(args.checkpoint)
         best_ckpt_path = f"{root}_best{ext or '.pt'}"
 
+    is_target_mode = cfg.pareto.controller_mode in ("target_feedback", "operational_feedback")
     controller = AdaptivePreferenceController(
         cfg.pareto,
-        seed=cfg.train.seed,
-        validate_targets=(cfg.pareto.controller_mode == "operational_feedback"),
+        seed=DEFAULT_SEED,
+        validate_targets=is_target_mode,
     )
     scalarizer = ParetoScalarizer(cfg, controller=controller)
     env = NFVEnvironment(cfg)
@@ -728,7 +707,7 @@ def main():
         print(f"[ablation] LL policy loaded from {args.ll_checkpoint}, training frozen.")
 
     tracker = MetricsTracker()
-    pareto_archive = ParetoArchive(max_size=args.archive_size)
+    pareto_archive = ParetoArchive(max_size=DEFAULT_ARCHIVE_SIZE)
 
     best_val_ar = -1.0
     best_val_cost = float("inf")
@@ -766,7 +745,7 @@ def main():
         else:
             scalarizer.w_accept = float(_rckpt.get("w_accept", scalarizer.w_accept))
             scalarizer.w_cost = float(_rckpt.get("w_cost", scalarizer.w_cost))
-        if vgae.temporal_enabled and "vgae_graph_states" in _rckpt:
+        if getattr(vgae, "temporal_enabled", False) and "vgae_graph_states" in _rckpt:
             vgae._graph_states = {
                 k: v.to(device) for k, v in _rckpt["vgae_graph_states"].items()
             }
@@ -787,10 +766,7 @@ def main():
                 torch.cuda.set_rng_state_all([t.cpu() for t in rng_s["cuda"]])
         print(f"[resume] Resumed from {args.checkpoint} at epoch {start_epoch}, global_ep={global_ep}")
 
-    parsed_cache = {}
-    if len(train_paths) <= 50:
-        for p in train_paths:
-            parsed_cache[p] = parse_episode(p)
+    parsed_cache = {p: parse_episode(p) for p in train_paths} if len(train_paths) <= 50 else {}
     val_cache = {p: parse_episode(p) for p in val_paths} if val_paths else {}
 
     def _build_ckpt_payload(epoch_num: int) -> dict:
@@ -843,7 +819,7 @@ def main():
             payload["ll_buffer"] = list(ll_agent.buffer.buf)
         return payload
 
-    with TrainingLogger(log_dir=args.log_dir, csv_path=args.csv) as logger:
+    with TrainingLogger(log_dir=DEFAULT_LOG_DIR, csv_path=args.csv) as logger:
         try:
             for epoch in range(start_epoch, args.epochs + 1):
                 epoch_paths = train_paths.copy()
@@ -857,6 +833,11 @@ def main():
                         if is_warmup:
                             hl_agent.epsilon, ll_agent.epsilon = 1.0, 1.0
 
+                        fixed_w_ep = None
+                        if cfg.pareto.controller_mode == "adaptive" and random.random() < cfg.train.random_pref_prob:
+                            w_rand = random.uniform(cfg.pareto.w_min, cfg.pareto.w_max)
+                            fixed_w_ep = (w_rand, 1.0 - w_rand)
+
                         env.reset(G, reqs, topology_id=topo_id)
                         env._episode_id = global_ep
                         ep_start = time.perf_counter()
@@ -865,6 +846,7 @@ def main():
                             env, vgae, hl_agent, ll_agent, vgae_optimizer, scalarizer, cfg, device,
                             pareto_archive=pareto_archive, tracker=tracker, train=True,
                             verbose=args.verbose and global_ep <= 2,
+                            fixed_weight=fixed_w_ep,
                             ll_frozen=ll_frozen,
                         )
 
@@ -884,10 +866,9 @@ def main():
                             f"AccRatio={m.acceptance_ratio:.3f} | acc={m.accepted} rej={m.rejected} | "
                             f"HL_R={m.hl_reward:.2f} LL_R={m.ll_reward:.2f} | "
                             f"HL_L={m.hl_loss:.4f} LL_L={m.ll_loss:.4f} VGAE_L={m.vgae_loss:.4f} | "
-                            f"eps={m.epsilon:.3f} | DeployCost={m.total_deploy_cost:.2f} AvgCost={avg_c:.2f} "
-                            f"NodeCost={stats.get('total_node_placement_cost', 0.0):.2f} | "
+                            f"eps={m.epsilon:.3f} | DeployCost={m.total_deploy_cost:.2f} AvgCost={avg_c:.2f} | "
                             f"w=({stats['w_accept']:.3f}->{stats['post_w_accept']:.3f}) | "
-                            f"Archive={stats['pareto_archive_size']} | time={time.perf_counter() - ep_start:.1f}s",
+                            f"time={time.perf_counter() - ep_start:.1f}s",
                             flush=True,
                         )
 
@@ -915,18 +896,14 @@ def main():
         except RuntimeError as e:
             if "out of memory" in str(e).lower() and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-                print(f"[OOM] CUDA out of memory at global_ep={global_ep}; latest atomic checkpoint preserved at {args.checkpoint}", flush=True)
+                print(f"[OOM] CUDA out of memory at global_ep={global_ep}; latest checkpoint preserved at {args.checkpoint}", flush=True)
             raise
 
     if start_epoch > args.epochs:
         print(f"Checkpoint already at epoch >= {args.epochs}: {args.checkpoint}")
 
-    wh_path = args.weight_history_csv
-    if not wh_path and args.csv:
-        csv_dir = os.path.dirname(os.path.abspath(args.csv))
-        wh_path = os.path.join(csv_dir, "weight_history.csv")
-    if wh_path and scalarizer.controller.history:
-        import csv as _csv
+    if args.csv and scalarizer.controller.history:
+        wh_path = os.path.join(os.path.dirname(os.path.abspath(args.csv)), "weight_history.csv")
         os.makedirs(os.path.dirname(os.path.abspath(wh_path)), exist_ok=True)
         fieldnames = list(scalarizer.controller.history[0].to_dict().keys())
         with open(wh_path, "w", newline="") as f:

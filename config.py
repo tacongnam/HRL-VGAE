@@ -79,7 +79,14 @@ class ParetoConfig:
     cost_weight_init: float = 0.5
     w_min: float = 0.05
     w_max: float = 0.95
-    controller_mode: str = "operational_feedback"  # "operational_feedback", "ar_only", "fixed", "random_continuous"
+    controller_mode: str = "adaptive"  # "ar_only", "fixed", "random_continuous", "operational_feedback"
+    adaptive_window_n: int = 10
+    adaptive_warmup: int = 2
+    ema_alpha: float = 0.3
+    kappa: float = 0.05
+    eta: float = 0.5
+    delta_a: float = 1e-6
+    delta_c: float = 1e-6
     target_ar: Optional[float] = None
     cost_budget: Optional[float] = None
     alpha_w: float = 0.05
@@ -91,12 +98,8 @@ class ParetoConfig:
     utopia_momentum: float = 0.98
     front_log_every: int = 25
     hv_ref_cost: float = -25.0
-    hv_ref_delay: float = -25.0
-    hv_ref_balance: float = -25.0
     hv_ref_success: float = -25.0
     failure_penalty_cost: float = 1.0
-    failure_penalty_delay: float = 1.0
-    failure_penalty_balance: float = 10.0
     failure_penalty_success: float = 1.0
     ll_ref_momentum: float = 0.99
     ll_ref_margin: float = 1.0
@@ -137,6 +140,7 @@ class TrainConfig:
     k_hop_explore: int = 3
     ablation_mode: str = "HRL-VGAE"
     use_preference_in_state: bool = True
+    random_pref_prob: float = 0.5  # Tỷ lệ episode dùng random preference sampling
 
 
 @dataclass

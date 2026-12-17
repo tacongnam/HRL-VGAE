@@ -1,9 +1,19 @@
+from collections import deque
 from dataclasses import asdict, dataclass
+import math
 import random
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 import numpy as np
 
-from config import Config, ParetoConfig
+from config import ParetoConfig
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        z = math.exp(-min(x, 60.0))
+        return 1.0 / (1.0 + z)
+    z = math.exp(max(x, -60.0))
+    return z / (1.0 + z)
 
 
 @dataclass
@@ -32,13 +42,14 @@ class AdaptivePreferenceController:
 
     Maintains w_acc in [w_min, w_max] and w_cost = 1.0 - w_acc, always initialized
     at (0.5, 0.5). Supports:
+      - 'adaptive': regret/EMA/sigmoid adaptive controller (no target_ar/cost_budget required).
       - 'operational_feedback': normalized AR & cost-budget feedback with deadband.
       - 'ar_only': legacy AR-only adaptation rule (for Adaptive-Old ablation).
       - 'fixed': keeps weight constant.
       - 'random_continuous': continuous random perturbation without feedback.
     """
 
-    VALID_MODES = ("operational_feedback", "ar_only", "fixed", "random_continuous")
+    VALID_MODES = ("adaptive", "operational_feedback", "ar_only", "fixed", "random_continuous")
 
     def __init__(
         self,
@@ -82,6 +93,22 @@ class AdaptivePreferenceController:
         self._calib_ars: List[float] = []
         self._calib_costs: List[float] = []
 
+        # Adaptive regret / EMA / sigmoid state
+        self.window_n = int(getattr(self.cfg, "adaptive_window_n", 5))
+        self.warmup = int(getattr(self.cfg, "adaptive_warmup", 0))
+        self.ema_alpha = float(getattr(self.cfg, "ema_alpha", 0.3))
+        self.kappa = float(getattr(self.cfg, "kappa", 0.05))
+        self.eta = float(getattr(self.cfg, "eta", 0.2))
+        self.delta_a = float(getattr(self.cfg, "delta_a", 1e-3))
+        self.delta_c = float(getattr(self.cfg, "delta_c", 1e-3))
+
+        self.theta: float = 0.0
+        self.ema_d_a: float = 0.0
+        self.ema_d_c: float = 0.0
+        self._ema_initialized: bool = False
+        self.ar_history: Deque[float] = deque(maxlen=max(1, self.window_n))
+        self.cost_history: Deque[float] = deque(maxlen=max(1, self.window_n))
+
     def validate_operational_targets(self) -> None:
         missing = []
         if self.target_ar is None:
@@ -94,7 +121,7 @@ class AdaptivePreferenceController:
                 f"configuration parameters: {', '.join(missing)}. "
                 "Supply --target-ar and --cost-budget (or set cfg.pareto.target_ar / "
                 "cfg.pareto.cost_budget), or select an alternative controller_mode "
-                "('ar_only', 'fixed', 'random_continuous')."
+                "('adaptive', 'ar_only', 'fixed', 'random_continuous')."
             )
         if not (0.0 <= float(self.target_ar) <= 1.0):
             raise ValueError(f"target_ar must be in [0, 1], got {self.target_ar}")
@@ -116,8 +143,19 @@ class AdaptivePreferenceController:
         self.w_cost = 0.5
         return self.weights
 
+    def reset_state(self) -> Tuple[float, float]:
+        """Reset adaptive controller internal state for a new independent scenario/trace."""
+        self.theta = 0.0
+        self.ema_d_a = 0.0
+        self.ema_d_c = 0.0
+        self._ema_initialized = False
+        self.ar_history.clear()
+        self.cost_history.clear()
+        self.step_count = 0
+        self.history.clear()
+        return self.reset_to_initial()
+
     def calibrate_scales_from_training(self, ars: List[float], costs_per_accepted: List[float]) -> Tuple[float, float]:
-        """Fix normalization scales s_AR and s_C from training data only."""
         if ars:
             std_ar = float(np.std(ars))
             self.s_ar = max(0.05, std_ar)
@@ -129,11 +167,11 @@ class AdaptivePreferenceController:
         return self.s_ar, self.s_c
 
     def observe_training_sample(self, ar: float, accepted: int, cost_per_accepted: Optional[float]) -> None:
-        """Collect training episode stats to calibrate fixed scales if not user-supplied."""
         if self._scales_calibrated:
             return
-        self._calib_ars.append(float(ar))
-        if accepted > 0 and cost_per_accepted is not None:
+        if math.isfinite(ar):
+            self._calib_ars.append(float(ar))
+        if accepted > 0 and cost_per_accepted is not None and math.isfinite(cost_per_accepted):
             self._calib_costs.append(float(cost_per_accepted))
         if len(self._calib_ars) >= 2:
             self.calibrate_scales_from_training(self._calib_ars, self._calib_costs)
@@ -147,7 +185,6 @@ class AdaptivePreferenceController:
         total_cost: float,
         cost_per_accepted: Optional[float] = None,
     ) -> Tuple[float, float]:
-        """Compute feedback and update (w_acc, w_cost) continuously within [w_min, w_max]."""
         prev_w_acc = self.w_acc
         prev_w_cost = self.w_cost
         self.step_count += 1
@@ -188,8 +225,6 @@ class AdaptivePreferenceController:
             if accepted > 0 and cost_per_accepted_val is not None:
                 e_c = (cost_per_accepted_val - float(self.cost_budget)) / (self.s_c + self.eps)
             else:
-                # Safe explicit handling when no requests were accepted: do not divide by zero
-                # and do not let missing cost pull w_acc down.
                 e_c = 0.0
 
             e_ar_eff = 0.0 if abs(e_ar) <= self.deadband else e_ar
@@ -205,6 +240,53 @@ class AdaptivePreferenceController:
                 direction = "increase_cost"
             else:
                 direction = "clamped"
+        elif self.mode == "adaptive":
+            if math.isfinite(ar):
+                self.ar_history.append(float(ar))
+            if accepted > 0 and cost_per_accepted_val is not None and math.isfinite(cost_per_accepted_val):
+                self.cost_history.append(float(cost_per_accepted_val))
+
+            if (
+                self.step_count <= self.warmup
+                or len(self.ar_history) < self.window_n
+                or len(self.cost_history) < self.window_n
+            ):
+                direction = "adaptive_warmup"
+            else:
+                ar_min, ar_max = min(self.ar_history), max(self.ar_history)
+                c_min, c_max = min(self.cost_history), max(self.cost_history)
+
+                if ar_max - ar_min > self.delta_a:
+                    d_a = (ar_max - float(ar)) / max(ar_max - ar_min, self.delta_a)
+                else:
+                    d_a = 0.0
+
+                if accepted > 0 and cost_per_accepted_val is not None and (c_max - c_min > self.delta_c):
+                    d_c = (cost_per_accepted_val - c_min) / max(c_max - c_min, self.delta_c)
+                else:
+                    d_c = 0.0
+
+                e_ar = float(np.clip(d_a, 0.0, 1.0))
+                e_c = float(np.clip(d_c, 0.0, 1.0))
+
+                if not self._ema_initialized:
+                    self.ema_d_a, self.ema_d_c = e_ar, e_c
+                    self._ema_initialized = True
+                else:
+                    self.ema_d_a = self.ema_alpha * e_ar + (1.0 - self.ema_alpha) * self.ema_d_a
+                    self.ema_d_c = self.ema_alpha * e_c + (1.0 - self.ema_alpha) * self.ema_d_c
+
+                g = self.ema_d_a - self.ema_d_c
+                self.theta = (1.0 - self.kappa) * self.theta + self.eta * g
+                raw_new = self.w_min + (self.w_max - self.w_min) * _sigmoid(self.theta)
+                new_w_acc = float(np.clip(raw_new, self.w_min, self.w_max))
+
+                if new_w_acc > prev_w_acc + 1e-12:
+                    direction = "increase_acc"
+                elif new_w_acc < prev_w_acc - 1e-12:
+                    direction = "increase_cost"
+                else:
+                    direction = "hold"
         else:
             raise ValueError(f"Unknown controller_mode: {self.mode}")
 
@@ -247,12 +329,30 @@ class AdaptivePreferenceController:
             "scales_calibrated": bool(self._scales_calibrated),
             "legacy_rate": float(self.legacy_rate),
             "step_count": int(self.step_count),
+            "window_n": int(self.window_n),
+            "warmup": int(self.warmup),
+            "ema_alpha": float(self.ema_alpha),
+            "kappa": float(self.kappa),
+            "eta": float(self.eta),
+            "delta_a": float(self.delta_a),
+            "delta_c": float(self.delta_c),
+            "theta": float(self.theta),
+            "ema_d_a": float(self.ema_d_a),
+            "ema_d_c": float(self.ema_d_c),
+            "ema_initialized": bool(self._ema_initialized),
+            "ar_history": list(self.ar_history),
+            "cost_history": list(self.cost_history),
             "rng_state": self._rng.getstate(),
             "history": [r.to_dict() for r in self.history],
         }
 
-    def load_state_dict(self, state: Dict[str, Any]) -> None:
-        self.mode = state.get("mode", self.mode)
+    def load_state_dict(
+        self,
+        state: Dict[str, Any],
+        *,
+        override_mode: Optional[str] = None,
+    ) -> None:
+        self.mode = override_mode if override_mode is not None else state.get("mode", self.mode)
         self.w_min = float(state.get("w_min", self.w_min))
         self.w_max = float(state.get("w_max", self.w_max))
         w_acc = float(state.get("w_acc", 0.5))
@@ -267,6 +367,19 @@ class AdaptivePreferenceController:
         self._scales_calibrated = bool(state.get("scales_calibrated", self._scales_calibrated))
         self.legacy_rate = float(state.get("legacy_rate", self.legacy_rate))
         self.step_count = int(state.get("step_count", 0))
+        self.window_n = int(state.get("window_n", self.window_n))
+        self.warmup = int(state.get("warmup", self.warmup))
+        self.ema_alpha = float(state.get("ema_alpha", self.ema_alpha))
+        self.kappa = float(state.get("kappa", self.kappa))
+        self.eta = float(state.get("eta", self.eta))
+        self.delta_a = float(state.get("delta_a", self.delta_a))
+        self.delta_c = float(state.get("delta_c", self.delta_c))
+        self.theta = float(state.get("theta", self.theta))
+        self.ema_d_a = float(state.get("ema_d_a", self.ema_d_a))
+        self.ema_d_c = float(state.get("ema_d_c", self.ema_d_c))
+        self._ema_initialized = bool(state.get("ema_initialized", self._ema_initialized))
+        self.ar_history = deque(state.get("ar_history", []), maxlen=max(1, self.window_n))
+        self.cost_history = deque(state.get("cost_history", []), maxlen=max(1, self.window_n))
         if state.get("rng_state") is not None:
             self._rng.setstate(state["rng_state"])
         if "history" in state:
