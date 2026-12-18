@@ -12,7 +12,7 @@ runs/*
 .venv
 *.pt
 *.md
-!readme.md
+!README.md
 *.csv
 .prettierrc
 pyproject.toml

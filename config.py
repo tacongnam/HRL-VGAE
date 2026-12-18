@@ -155,7 +155,7 @@ class ExperimentScenarioConfig:
     topology: str = "COGENT"
     workload: str = "Normal"
     server_distribution: str = "Uniform"
-    scenario_id: int = 0
+    
 
     @property
     def scenario_key(self) -> str:

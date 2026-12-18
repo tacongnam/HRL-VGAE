@@ -132,7 +132,6 @@ def _run_single_method_eval(
     method_name: str,
     ablation_mode: str,
     scenario_path: str,
-    scenario_id: str,
     checkpoint: str,
     cfg: Config,
     device: torch.device,
@@ -231,7 +230,6 @@ def _run_single_method_eval(
         "method": method_name,
         "ablation_mode": ablation_mode,
         "ablated_component": ablated_component,
-        "scenario_id": scenario_id,
         "scenario_path": scenario_path,
         "checkpoint": ckpt_used,
         "controller_mode": cfg_run.pareto.controller_mode,
@@ -275,7 +273,7 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
     scen_path = resolve_scenario_path(args.topology, args.distribution, args.workload, scenario_file=args.scenario_file)
     if not os.path.isfile(scen_path):
         raise FileNotFoundError(f"Selected scenario file not found: {scen_path}")
-    scen_id = f"{args.topology.lower()}_{args.distribution.lower()}_{args.workload.lower()}_s{args.scenario_id}"
+    scen_id = f"{args.topology.lower()}_{args.distribution.lower()}_{args.workload.lower()}"
     out_dir = os.path.join(args.results_dir, "single_scenario", args.study, scen_id)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -302,7 +300,6 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
                 method_name=name,
                 ablation_mode="HRL-VGAE",
                 scenario_path=scen_path,
-                scenario_id=scen_id,
                 checkpoint=args.checkpoint,
                 cfg=cfg,
                 device=device,
@@ -330,7 +327,6 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
                 method_name=name,
                 ablation_mode=abl_mode,
                 scenario_path=scen_path,
-                scenario_id=scen_id,
                 checkpoint=args.checkpoint,
                 cfg=cfg,
                 device=device,
@@ -356,7 +352,7 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
                 method_name=name,
                 ablation_mode=abl_mode,
                 scenario_path=scen_path,
-                scenario_id=scen_id,
+                
                 checkpoint=args.checkpoint,
                 cfg=cfg,
                 device=device,
@@ -378,7 +374,7 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
         {
             "mode": "single_scenario",
             "study": args.study,
-            "scenario_id": scen_id,
+            
             "scenario_path": scen_path,
             "checkpoint": args.checkpoint,
             "git_commit": get_git_commit(),
@@ -414,7 +410,6 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
             err = f"Missing scenario ({os.path.isfile(scen_path)}) or checkpoint ({os.path.isfile(ckpt_path)})"
             summary_rows.append({
                 "method": args.ablation,
-                "scenario_id": key,
                 "topology": topo,
                 "distribution": dist,
                 "workload": wl,
@@ -426,7 +421,7 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
             method_name=args.ablation,
             ablation_mode=args.ablation,
             scenario_path=scen_path,
-            scenario_id=key,
+            
             checkpoint=ckpt_path,
             cfg=cfg,
             device=device,
@@ -448,7 +443,6 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
                 "topology": topo,
                 "distribution": dist,
                 "workload": wl,
-                "scenario_id": key,
                 "checkpoint": ckpt_path,
                 "online_adaptation": args.online_adaptation,
                 "git_commit": get_git_commit(),
@@ -507,7 +501,7 @@ def main():
     cfg.experiment_scenario.topology = args.topology.upper()
     cfg.experiment_scenario.server_distribution = args.distribution.capitalize()
     cfg.experiment_scenario.workload = args.workload.capitalize()
-    cfg.experiment_scenario.scenario_id = args.scenario_id
+    
 
     device = _resolve_device()
     if args.mode == "single_scenario":

@@ -246,7 +246,6 @@ class TestExperimentRunner(unittest.TestCase):
                 topology = "NSF"
                 distribution = "Centers"
                 workload = "Easy"
-                scenario_id = 0
                 scenario_file = SAMPLE_EPISODE
                 val_file = ""
                 checkpoint = ""
@@ -263,7 +262,6 @@ class TestExperimentRunner(unittest.TestCase):
             with open(metrics_csv) as f:
                 rows = list(csv.DictReader(f))
             # Executed only the selected single scenario
-            self.assertEqual(set(r["scenario_id"] for r in rows), {"nsf_centers_easy_s0"})
             # All methods used the identical scenario_path and generated_requests
             self.assertEqual(len(set(r["scenario_path"] for r in rows)), 1)
             self.assertEqual(len(set(r["generated_requests"] for r in rows)), 1)
