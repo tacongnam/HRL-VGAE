@@ -143,8 +143,9 @@ class AdaptivePreferenceController:
         self.w_cost = 0.5
         return self.weights
 
-    def reset_state(self) -> Tuple[float, float]:
+    def reset_state(self, trace_id: Optional[str] = None, *, reset_weight: bool = True) -> Tuple[float, float]:
         """Reset adaptive controller internal state for a new independent scenario/trace."""
+        self.trace_id = trace_id
         self.theta = 0.0
         self.ema_d_a = 0.0
         self.ema_d_c = 0.0
@@ -153,7 +154,9 @@ class AdaptivePreferenceController:
         self.cost_history.clear()
         self.step_count = 0
         self.history.clear()
-        return self.reset_to_initial()
+        if reset_weight:
+            return self.reset_to_initial()
+        return self.weights
 
     def calibrate_scales_from_training(self, ars: List[float], costs_per_accepted: List[float]) -> Tuple[float, float]:
         if ars:

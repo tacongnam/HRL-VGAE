@@ -290,7 +290,7 @@ def _eval_ar_cost(args):
         for path in paths:
             if cfg.inference.online_adaptation and scalarizer.controller.mode == "adaptive":
                 if hasattr(scalarizer.controller, "reset_state"):
-                    scalarizer.controller.reset_state(trace_id=str(DEFAULT_SEED))
+                    scalarizer.controller.reset_state()
                 else:
                     scalarizer.controller.reset_to_initial()
             else:
