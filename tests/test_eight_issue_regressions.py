@@ -154,6 +154,31 @@ class TestDeadlineAndRevenue(unittest.TestCase):
 
 
 class TestReplayAndTemporalState(unittest.TestCase):
+    def test_non_temporal_replay_refresh_only_encodes_requested_observations(self):
+        cfg = Config()
+        cfg.vgae.encoder_type = "mlp"
+        cfg.vgae.temporal = False
+        vgae = MNVGAE(cfg)
+        history = ReplayObservationHistory("small")
+        edge_index = torch.tensor([[0, 1], [1, 0]], dtype=torch.long)
+        for index in range(32):
+            history.add(
+                (index, float(index)),
+                torch.full((2, cfg.vgae.d_in), float(index)),
+                edge_index,
+            )
+
+        with patch.object(vgae, "forward", wraps=vgae.forward) as forward:
+            refreshed = refresh_replay_embeddings(
+                [(history, 7), (history, 31)],
+                vgae,
+                torch.device("cpu"),
+                cfg,
+            )
+
+        self.assertEqual(forward.call_count, 2)
+        self.assertEqual(set(refreshed), {(history.cache_id, 7), (history.cache_id, 31)})
+
     def test_replay_embeddings_are_recomputed_from_raw_observation_history(self):
         cfg = Config()
         cfg.vgae.encoder_type = "mlp"

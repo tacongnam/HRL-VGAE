@@ -54,6 +54,7 @@ from utils.experiment_metadata import (
     validate_disjoint_splits,
     validate_checkpoint_compatibility,
 )
+from utils.checkpointing import should_save_checkpoint
 
 DEFAULT_SEED = 42
 DEFAULT_ARCHIVE_SIZE = 200
@@ -161,12 +162,10 @@ def refresh_replay_embeddings(contexts, vgae, device, cfg):
 
     cache = vgae._replay_embedding_cache
     version = vgae._encoder_version
-    max_indices = {}
     histories = {}
     for history, index in unique_contexts.values():
         history_key = history.cache_id
         histories[history_key] = history
-        max_indices[history_key] = max(max_indices.get(history_key, -1), index)
 
     refreshed = {}
     missing = []
@@ -181,6 +180,9 @@ def refresh_replay_embeddings(contexts, vgae, device, cfg):
             refreshed[(history_key, index)] = cached[:2]
     if not missing:
         return refreshed
+    missing_by_history = {}
+    for history_key, index in missing:
+        missing_by_history.setdefault(history_key, []).append(index)
 
     was_training = vgae.training
     saved_temporal = None
@@ -197,24 +199,31 @@ def refresh_replay_embeddings(contexts, vgae, device, cfg):
     try:
         with torch.no_grad():
             for history_key, history in histories.items():
+                missing_indices = missing_by_history.get(history_key)
+                if not missing_indices:
+                    continue
                 edge_index = history.edge_index.to(device)
                 graph_id = history.graph_id
                 temporal = getattr(vgae, "temporal_enabled", False)
-                start_index = 0
                 if temporal:
-                    cached_prefixes = [
-                        index for index in range(max_indices[history_key] + 1)
-                        if (history_key, index, version) in cache
-                    ]
-                    if cached_prefixes:
-                        start_index = max(cached_prefixes) + 1
-                        prefix = max(cached_prefixes)
+                    max_index = max(missing_indices)
+                    prefix = -1
+                    while prefix + 1 <= max_index and (
+                        history_key,
+                        prefix + 1,
+                        version,
+                    ) in cache:
+                        prefix += 1
+                    if prefix >= 0:
                         prefix_data = cache[(history_key, prefix, version)]
                         vgae._graph_states[graph_id] = prefix_data[2].to(device)
                         vgae._graph_observation_keys[graph_id] = prefix
                         if prefix_data[3] is not None:
                             vgae._graph_previous_states[graph_id] = prefix_data[3].to(device)
-                for index in range(start_index, max_indices[history_key] + 1):
+                    indices_to_process = range(prefix + 1, max_index + 1)
+                else:
+                    indices_to_process = sorted(missing_indices)
+                for index in indices_to_process:
                     cache_key = (history_key, index, version)
                     cached = cache.get(cache_key)
                     if cached is not None:
@@ -327,14 +336,18 @@ def _compute_recon_loss_sampled(z_nodes, edge_index, num_nodes, neg_ratio, devic
     attempts = 0
     max_attempts = max(100, num_neg * 20)
     while len(negative_pairs) < num_neg and attempts < max_attempts:
-        u = int(torch.randint(0, num_nodes, (1,), device=device).item())
-        v = int(torch.randint(0, num_nodes, (1,), device=device).item())
-        attempts += 1
-        if u == v:
-            continue
-        pair = tuple(sorted((u, v)))
-        if pair not in positive_pairs:
-            negative_pairs.add(pair)
+        batch_size = min(64, max_attempts - attempts)
+        candidates = torch.randint(
+            0, num_nodes, (batch_size, 2), device=device
+        ).cpu().tolist()
+        for u, v in candidates:
+            attempts += 1
+            if u != v:
+                pair = (u, v) if u < v else (v, u)
+                if pair not in positive_pairs:
+                    negative_pairs.add(pair)
+            if len(negative_pairs) >= num_neg or attempts >= max_attempts:
+                break
     if not negative_pairs:
         return F.binary_cross_entropy_with_logits(
             pos_score, torch.ones_like(pos_score), reduction="mean"
@@ -422,11 +435,6 @@ def load_pretrained_vgae(vgae: MNVGAE, checkpoint_path: str, device: torch.devic
             param.requires_grad_(False)
         elif name.startswith("temporal_cell"):
             temporal_params.append(param)
-    log_event(
-        "PRETRAIN",
-        f"Loaded VGAE from {checkpoint_path} | "
-        f"Trainable temporal params: {len(temporal_params)}",
-    )
     return optim.Adam(temporal_params, lr=1e-3) if temporal_params else None
 
 
@@ -1114,6 +1122,7 @@ def main():
     parser.add_argument("--csv", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--passes-per-file", type=int, default=1)
+    parser.add_argument("--checkpoint-interval", type=int, default=5)
     parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--resume-train", action="store_true")
     parser.add_argument("--save-replay-buffer", action="store_true")
@@ -1150,8 +1159,10 @@ def main():
     parser.add_argument("--distribution", type=str, default=None)
     parser.add_argument("--difficulty", "--workload", dest="difficulty", type=str, default=None)
     args = parser.parse_args()
+    if args.checkpoint_interval < 1:
+        parser.error("--checkpoint-interval must be at least 1")
 
-    log_event("EXPERIMENT", "START | Initializing training experiment")
+    log_event("EXPERIMENT", "START | Initializing experiment")
     experiment_config = load_experiment_config()
     topology, distribution, difficulty = resolve_scenario(
         experiment_config,
@@ -1193,39 +1204,57 @@ def main():
     device = _auto_device()
     env_meta = _runtime_env_meta(device, DEFAULT_SEED)
 
-    with ProgressMonitor("SCENARIO_LOADING", "Resolving training episode paths"):
+    try:
         train_paths = [args.train_file] if args.train_file else discover_episodes(args.train_dir)
-    if not train_paths:
-        raise FileNotFoundError("No training files found.")
-    with ProgressMonitor("SCENARIO_LOADING", "Resolving validation episode paths"):
-        val_paths = [args.val_file] if args.val_file else (discover_episodes(args.val_dir) if args.val_dir else [])
-    log_event(
-        "EXPERIMENT",
-        f"Configuration resolved | Scenario: {topology}-{distribution}-{difficulty} | "
-        f"Training files: {len(train_paths)} | Validation files: {len(val_paths)} | "
-        f"Device: {device} | Seed: {DEFAULT_SEED}",
-    )
-    log_event(
-        "SCENARIO_LOADING",
-        f"Resolved training and validation paths for {topology}-{distribution}-{difficulty}",
-    )
-    test_root = Path(experiment_config["paths"]["test_episode_dir"])
-    if not test_root.is_absolute():
-        test_root = Path(__file__).resolve().parent.parent / test_root
-    test_root = test_root.resolve()
-    test_scenario_dir = (
-        test_root / topology.lower() / distribution.lower() / difficulty.lower()
-    )
-    test_paths = sorted(str(path) for path in test_scenario_dir.glob("episode_*.json"))
-    with ProgressMonitor(
-        "SCENARIO_LOADING",
-        f"Validating train/validation/test splits ({len(train_paths)}/{len(val_paths)}/{len(test_paths)} files)",
-    ):
+        if not train_paths:
+            raise FileNotFoundError("No training files found.")
+        val_paths = (
+            [args.val_file]
+            if args.val_file
+            else (discover_episodes(args.val_dir) if args.val_dir else [])
+        )
+        test_root = Path(experiment_config["paths"]["test_episode_dir"])
+        if not test_root.is_absolute():
+            test_root = Path(__file__).resolve().parent.parent / test_root
+        test_root = test_root.resolve()
+        test_scenario_dir = (
+            test_root / topology.lower() / distribution.lower() / difficulty.lower()
+        )
+        test_paths = sorted(str(path) for path in test_scenario_dir.glob("episode_*.json"))
+        log_event(
+            "EXPERIMENT",
+            f"Configuration | Scenario: {topology}-{distribution}-{difficulty} | "
+            f"Train: {len(train_paths)} | Validation: {len(val_paths)} | "
+            f"Test: {len(test_paths)} | Device: {device} | Seed: {DEFAULT_SEED} | "
+            f"Pretrained VGAE: {args.pretrained_vgae or 'None'}",
+        )
+    except Exception as exc:
+        log_event(
+            "SCENARIO_LOADING",
+            f"FAILED | Resolving scenario paths | {type(exc).__name__}: {exc}",
+        )
+        raise
+
+    with ProgressMonitor("SCENARIO_LOADING", "Loading scenario data"):
         split_manifests = _validate_disjoint_episode_paths(
             train_paths, val_paths, test_paths
         )
         checkpoint_metadata = build_checkpoint_metadata(
             cfg, split_manifests, str(test_root)
+        )
+        parsed_cache = {}
+        val_cache = {}
+        paths_to_parse = (train_paths if len(train_paths) <= 50 else []) + val_paths
+        for path in paths_to_parse:
+            cache = parsed_cache if path in train_paths else val_cache
+            cache[path] = parse_episode(path)
+        train_cost_bounds = cost_reference_bounds_for_paths(
+            train_paths, cfg, log_progress=False
+        )
+        val_cost_bounds = (
+            cost_reference_bounds_for_paths(val_paths, cfg, log_progress=False)
+            if val_paths
+            else {}
         )
     best_ckpt_path = ""
     if val_paths:
@@ -1233,13 +1262,13 @@ def main():
         best_ckpt_path = f"{root}_best{ext or '.pt'}"
 
     is_target_mode = cfg.pareto.controller_mode in ("target_feedback", "operational_feedback")
-    controller = AdaptivePreferenceController(
-        cfg.pareto,
-        seed=DEFAULT_SEED,
-        validate_targets=is_target_mode,
-    )
-    scalarizer = ParetoScalarizer(cfg, controller=controller)
-    with ProgressMonitor("ENV_INIT", f"Initializing environment and policies on {device}"):
+    with ProgressMonitor("ENV_INIT", "Initializing environment and policies"):
+        controller = AdaptivePreferenceController(
+            cfg.pareto,
+            seed=DEFAULT_SEED,
+            validate_targets=is_target_mode,
+        )
+        scalarizer = ParetoScalarizer(cfg, controller=controller)
         env = NFVEnvironment(cfg)
         vgae = MNVGAE(cfg).to(device)
         hl_agent = HLAgent(cfg, device, scalarizer=scalarizer)
@@ -1251,14 +1280,21 @@ def main():
 
     ll_frozen = False
     if args.ll_checkpoint:
-        with ProgressMonitor("CHECKPOINT", f"Loading frozen LL policy: {args.ll_checkpoint}"):
+        try:
             _ckpt = torch.load(args.ll_checkpoint, map_location=device, weights_only=False)
             _validate_ckpt_arch(_ckpt, cfg, check_rl=True)
             ll_agent.q_net.load_state_dict(_ckpt["ll_q"])
             ll_agent.target_net.load_state_dict(_ckpt["ll_q"])
+        except Exception as exc:
+            log_event(
+                "ENV_INIT",
+                f"FAILED | Loading frozen LL policy {args.ll_checkpoint} | "
+                f"{type(exc).__name__}: {exc}",
+            )
+            raise
         ll_agent.epsilon = cfg.qnet.eps_end
         ll_frozen = True
-        log_event("CHECKPOINT", f"LL policy loaded from {args.ll_checkpoint}; training frozen")
+        log_event("ENV_INIT", f"LL policy loaded from {args.ll_checkpoint}; training frozen")
 
     tracker = MetricsTracker()
     pareto_archive = ParetoArchive(max_size=DEFAULT_ARCHIVE_SIZE)
@@ -1268,13 +1304,22 @@ def main():
     start_epoch = 1
     global_ep = 0
     total_train_episodes = args.epochs * len(train_paths) * args.passes_per_file
+    episodes_per_epoch = len(train_paths) * args.passes_per_file
+    resume_episode_offset = 0
     warmup_episodes = args.warmup_epochs * len(train_paths) * args.passes_per_file
     decay_episodes = int((total_train_episodes - warmup_episodes) * 0.75)
     eps_decay_per_ep = (cfg.qnet.eps_end / cfg.qnet.eps_start) ** (1.0 / max(1, decay_episodes))
 
     if args.resume_train and os.path.isfile(args.checkpoint):
-        with ProgressMonitor("CHECKPOINT", f"Loading resume checkpoint: {args.checkpoint}"):
+        try:
             _rckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+        except Exception as exc:
+            log_event(
+                "EXPERIMENT",
+                f"FAILED | Loading resume checkpoint {args.checkpoint} | "
+                f"{type(exc).__name__}: {exc}",
+            )
+            raise
         validate_checkpoint_compatibility(
             _rckpt.get("experiment_metadata"), cfg
         )
@@ -1316,6 +1361,8 @@ def main():
             }
         start_epoch = int(_rckpt.get("epoch", 0)) + 1
         global_ep = int(_rckpt.get("global_ep", 0))
+        if episodes_per_epoch:
+            resume_episode_offset = global_ep % episodes_per_epoch
         best_val_ar = float(_rckpt.get("best_val_ar", -1.0))
         best_val_cost = float(_rckpt.get("best_val_cost", float("inf")))
         if "hl_buffer" in _rckpt:
@@ -1340,22 +1387,9 @@ def main():
             if torch.cuda.is_available() and rng_s.get("cuda") is not None:
                 torch.cuda.set_rng_state_all([t.cpu() for t in rng_s["cuda"]])
         log_event(
-            "CHECKPOINT",
+            "EXPERIMENT",
             f"Resumed from {args.checkpoint} at epoch {start_epoch}, global_ep={global_ep}",
         )
-
-    parsed_cache = {}
-    val_cache = {}
-    paths_to_parse = (train_paths if len(train_paths) <= 50 else []) + val_paths
-    with ProgressMonitor(
-        "SCENARIO_LOADING",
-        f"Parsing {len(paths_to_parse)} training and validation episodes",
-    ):
-        for path in paths_to_parse:
-            cache = parsed_cache if path in train_paths else val_cache
-            cache[path] = parse_episode(path)
-    train_cost_bounds = cost_reference_bounds_for_paths(train_paths, cfg)
-    val_cost_bounds = cost_reference_bounds_for_paths(val_paths, cfg) if val_paths else {}
 
     def _build_ckpt_payload(epoch_num: int) -> dict:
         payload = {
@@ -1409,6 +1443,35 @@ def main():
             payload["ll_buffer"] = list(ll_agent.buffer.buf)
         return payload
 
+    best_checkpoint_payload = None
+    best_checkpoint_pending = False
+
+    def _snapshot_ckpt_payload(epoch_num: int) -> dict:
+        payload = _build_ckpt_payload(epoch_num)
+        replay_buffers = {
+            key: payload.pop(key)
+            for key in ("hl_buffer", "ll_buffer")
+            if key in payload
+        }
+        snapshot = copy.deepcopy(payload)
+        snapshot.update(replay_buffers)
+        return snapshot
+
+    def _save_due_checkpoints(epoch_num: int) -> None:
+        nonlocal best_checkpoint_pending
+        with ProgressMonitor(
+            "CHECKPOINT",
+            f"Episode: {global_ep}/{total_train_episodes} | Path: {args.checkpoint}",
+        ):
+            _atomic_torch_save(_build_ckpt_payload(epoch_num), args.checkpoint)
+        if best_checkpoint_pending:
+            with ProgressMonitor(
+                "CHECKPOINT",
+                f"Episode: {global_ep}/{total_train_episodes} | Path: {best_ckpt_path}",
+            ):
+                _atomic_torch_save(best_checkpoint_payload, best_ckpt_path)
+            best_checkpoint_pending = False
+
     completed_training_episodes = 0
     completed_scenarios = set()
     successful_requests = 0
@@ -1422,11 +1485,6 @@ def main():
     last_train_cost = None
     last_eval_ar = None
     last_eval_cost = None
-    if warmup_episodes:
-        log_event(
-            "WARMUP",
-            f"START | Collecting initial experiences across {warmup_episodes} episodes",
-        )
     log_event(
         "TRAIN",
         f"START | Policy optimization across {max(0, args.epochs - start_epoch + 1)} epochs",
@@ -1437,14 +1495,28 @@ def main():
                 epoch_paths = train_paths.copy()
                 random.shuffle(epoch_paths)
                 is_warmup = epoch <= args.warmup_epochs
+                skip_completed_episodes = (
+                    resume_episode_offset if epoch == start_epoch else 0
+                )
+                checkpoint_due_at_epoch_end = False
 
                 for path in epoch_paths:
                     if path in parsed_cache:
                         G, reqs, _, topo_id = parsed_cache[path]
                     else:
-                        log_event("SCENARIO_LOADING", f"Loading training scenario: {path}")
-                        G, reqs, _, topo_id = parse_episode(path)
+                        try:
+                            G, reqs, _, topo_id = parse_episode(path)
+                        except Exception as exc:
+                            log_event(
+                                "SCENARIO_LOADING",
+                                f"FAILED | Loading training scenario {path} | "
+                                f"{type(exc).__name__}: {exc}",
+                            )
+                            raise
                     for _ in range(args.passes_per_file):
+                        if skip_completed_episodes:
+                            skip_completed_episodes -= 1
+                            continue
                         global_ep += 1
                         if is_warmup:
                             hl_agent.epsilon, ll_agent.epsilon = 1.0, 1.0
@@ -1506,6 +1578,15 @@ def main():
                                 f"HL loss: {m.hl_loss:.4f} | LL loss: {m.ll_loss:.4f}"
                             ),
                         )
+                        if should_save_checkpoint(
+                            global_ep,
+                            total_train_episodes,
+                            args.checkpoint_interval,
+                        ):
+                            if episodes_per_epoch and global_ep % episodes_per_epoch == 0:
+                                checkpoint_due_at_epoch_end = True
+                            else:
+                                _save_due_checkpoints(epoch - 1)
                 if val_paths and (not is_warmup or epoch == args.epochs):
                     prev_hl_eps, prev_ll_eps = hl_agent.epsilon, ll_agent.epsilon
                     hl_agent.epsilon, ll_agent.epsilon = 0.0, 0.0
@@ -1563,13 +1644,10 @@ def main():
                     log_event("VAL", f"Epoch {epoch} | val_AR={v_ar:.4f} | val_cost={v_cost:.2f}")
                     if v_ar > best_val_ar or (abs(v_ar - best_val_ar) < 1e-12 and v_cost < best_val_cost):
                         best_val_ar, best_val_cost = v_ar, v_cost
-                        with ProgressMonitor("CHECKPOINT", f"Saving best checkpoint: {best_ckpt_path}"):
-                            _atomic_torch_save(_build_ckpt_payload(epoch), best_ckpt_path)
-                with ProgressMonitor(
-                    "CHECKPOINT",
-                    f"Saving checkpoint | Epoch: {epoch}/{args.epochs} | Path: {args.checkpoint}",
-                ):
-                    _atomic_torch_save(_build_ckpt_payload(epoch), args.checkpoint)
+                        best_checkpoint_payload = _snapshot_ckpt_payload(epoch)
+                        best_checkpoint_pending = True
+                if checkpoint_due_at_epoch_end:
+                    _save_due_checkpoints(epoch)
         except RuntimeError as e:
             if "out of memory" in str(e).lower() and torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1593,11 +1671,6 @@ def main():
             for rec in scalarizer.controller.history:
                 w.writerow(rec.to_dict())
 
-    if warmup_episodes:
-        log_event(
-            "WARMUP",
-            f"COMPLETE | Episodes observed: {min(warmup_episodes, completed_training_episodes)}",
-        )
     log_event(
         "TRAIN",
         f"COMPLETE | Episodes: {completed_training_episodes} | "
@@ -1630,7 +1703,7 @@ def main():
         f"(front metrics not computed) | Checkpoint: {args.checkpoint} | Results: {args.csv}",
     )
     log_event(
-        "CHECKPOINT",
+        "EXPERIMENT",
         f"Final policy weights=({scalarizer.w_accept:.4f}, {scalarizer.w_cost:.4f}) | "
         f"Checkpoint: {args.checkpoint} | Training log: {args.csv}",
     )

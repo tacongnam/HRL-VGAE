@@ -1,8 +1,12 @@
 import io
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+from config import Config
+from utils.checkpointing import should_save_checkpoint
+from utils.deploy_cost import cost_reference_bounds_for_paths
 from utils.logger import (
     ProgressMonitor,
     format_elapsed,
@@ -23,6 +27,43 @@ class FlushAwareStream(io.StringIO):
 
 
 class ProgressLoggingTests(unittest.TestCase):
+    def test_checkpoint_interval_saves_every_fifth_episode_and_final(self):
+        saves = [
+            episode
+            for episode in range(1, 21)
+            if should_save_checkpoint(episode, 20, 5)
+        ]
+
+        self.assertEqual(saves, [5, 10, 15, 20])
+
+    def test_checkpoint_interval_always_saves_non_multiple_final_episode_once(self):
+        saves = [
+            episode
+            for episode in range(1, 19)
+            if should_save_checkpoint(episode, 18, 5)
+        ]
+
+        self.assertEqual(saves, [5, 10, 15, 18])
+
+    def test_checkpoint_interval_must_be_positive(self):
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            should_save_checkpoint(1, 20, 0)
+
+    def test_scenario_cost_bounds_can_join_parent_stage_without_nested_logs(self):
+        path = "scenario.json"
+        with (
+            patch("data.parse_episode", return_value=(None, [], None, "topology")),
+            patch("env.NFVEnvironment") as environment,
+            patch("utils.deploy_cost.ProgressMonitor") as progress_monitor,
+        ):
+            bounds = cost_reference_bounds_for_paths(
+                [path], Config(), log_progress=False
+            )
+
+        self.assertEqual(bounds, {str(Path(path).resolve()): (0.0, 0.0)})
+        environment.return_value.reset.assert_called_once()
+        progress_monitor.assert_not_called()
+
     def test_log_event_is_timestamped_and_flushed(self):
         stream = FlushAwareStream()
 

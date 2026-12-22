@@ -626,6 +626,32 @@ class TestResourceAndVGAERegressions(unittest.TestCase):
         self.assertAlmostEqual(env.get_node_hdd_free(0, 5.0), 20.0)
         self.assertAlmostEqual(env.get_edge_bw_free(0, 1, 5.0), 100.0)
 
+    def test_resource_timeline_coalesces_released_reservations(self):
+        cfg = Config()
+        G = __import__("networkx").Graph()
+        G.add_node(
+            0,
+            cpu_total=100.0,
+            ram_total=50.0,
+            hdd_total=20.0,
+            is_function_node=True,
+            cost_cpu=1.0,
+            cost_ram=1.0,
+            cost_stor=1.0,
+        )
+        env = NFVEnvironment(cfg)
+        env.reset(G, [])
+
+        for index in range(100):
+            start = float(index * 2)
+            end = start + 1.0
+            allocation = (0, [0], 10.0, 0.0, 0.0, 0.0, start, end)
+            env.allocate(0, [0], 10.0, 0.0, t_start=start, t_end=end)
+            env._rollback_resources([allocation])
+
+        self.assertEqual(env.G.nodes[0]["_cpu_times"], [0.0])
+        self.assertEqual(env.G.nodes[0]["_cpu_values"], [100.0])
+
     def test_reservations_follow_each_link_and_host_occupation_interval(self):
         G = __import__("networkx").Graph()
         for node in range(3):

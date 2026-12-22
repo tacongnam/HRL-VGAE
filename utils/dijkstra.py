@@ -20,9 +20,10 @@ def _query_interval_min(
 ) -> float:
     minimum = _query_sparse(times, values, t_start)
     if t_end > t_start:
-        for boundary in times:
-            if t_start < boundary < t_end:
-                minimum = min(minimum, _query_sparse(times, values, boundary))
+        start_idx = bisect.bisect_right(times, t_start)
+        end_idx = bisect.bisect_left(times, t_end)
+        for idx in range(start_idx, end_idx):
+            minimum = min(minimum, values[idx])
     return minimum
 
 
@@ -49,6 +50,7 @@ def custom_dijkstra(
     heappush = heapq.heappush
     exp = math.exp
     inf = math.inf
+    availability_cache = {}
 
     while heap:
         d, u = heappop(heap)
@@ -67,7 +69,14 @@ def custom_dijkstra(
             edge_end = edge_start + float(e["delay"])
             interval_start = edge_start if t_end is None else float(t)
             interval_end = edge_end if t_end is None else float(t_end)
-            bw_free = _query_interval_min(times, vals, interval_start, interval_end)
+            availability_key = (id(times), interval_start, interval_end)
+            try:
+                bw_free = availability_cache[availability_key]
+            except KeyError:
+                bw_free = _query_interval_min(
+                    times, vals, interval_start, interval_end
+                )
+                availability_cache[availability_key] = bw_free
             if bw_free < req_bw:
                 continue
             rho = 1.0 - bw_free / e["bw_total"]

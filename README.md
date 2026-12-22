@@ -56,6 +56,7 @@ python scripts/train.py --train-file data/testcase/cogent_uniform_normal.json \
 | `--train-dir DIR` | Train trên mọi `episode_*.json` trong thư mục (khi không có `--train-file`) |
 | `--val-file` / `--val-dir` | Validation, lưu thêm `<checkpoint>_best.pt` |
 | `--resume-train` | Tiếp tục từ `--checkpoint`; `--epochs` là tổng số epoch |
+| `--checkpoint-interval N` | Lưu checkpoint chính sau mỗi N episode hoàn tất (mặc định 5); luôn lưu episode cuối |
 | `--save-replay-buffer` | Lưu cả replay buffer, cần đặt ở lần chạy trước khi resume |
 | `--temporal` | Bật temporal cell (mặc định tắt) |
 | `--controller-mode` | `adaptive` (mặc định), `ar_only`, `fixed`, `random_continuous`, `operational_feedback` |
@@ -194,7 +195,7 @@ Chọn hành động: `score = -(max_i d_i + rho * sum_i d_i)`, với `d_i = w_i
 - VGAE cập nhật sau mỗi 20 SFC được chấp nhận, loss = tái tạo cạnh (negative sampling) + KL. Embedding DQN được detach; replay lưu tham chiếu quan sát thô và tái mã hóa bằng encoder hiện tại khi lấy mẫu.
 - Ở chế độ `adaptive`, mỗi episode có xác suất 0.5 dùng trọng số ngẫu nhiên. Các episode còn lại cập nhật bộ điều khiển sau khi kết thúc.
 
-**Checkpoint.** Ghi nguyên tử sau mỗi epoch: trọng số VGAE, HL, LL, target, optimizer, epsilon, trạng thái scalarizer, trạng thái RNG, cấu hình tương thích và manifest train/validation cùng test root. Checkpoint cũ thiếu metadata bị từ chối mặc định; chỉ dùng với `--allow-legacy-checkpoint` khi chấp nhận không xác minh được split/tương thích. Bản `_best` chọn theo AR validation, hòa thì theo chi phí thấp hơn.
+**Checkpoint.** Checkpoint chính được ghi nguyên tử sau mỗi 5 episode hoàn tất (có thể đổi bằng `--checkpoint-interval`) và luôn ở episode cuối; episode chưa hoàn thành không làm checkpoint mới. Nội dung checkpoint vẫn gồm trọng số VGAE, HL, LL, target, optimizer, epsilon, trạng thái scalarizer, trạng thái RNG, cấu hình tương thích và manifest train/validation cùng test root. Checkpoint cũ thiếu metadata bị từ chối mặc định; chỉ dùng với `--allow-legacy-checkpoint` khi chấp nhận không xác minh được split/tương thích. Bản `_best` chọn theo AR validation, hòa thì theo chi phí thấp hơn; nếu có cải thiện giữa các chu kỳ, bản tốt nhất được ghi ở chu kỳ checkpoint kế tiếp.
 
 **Đánh giá.** Mạng bị đóng băng, epsilon = 0, không có optimizer. Lưu ý ở phiên bản hiện tại:
 

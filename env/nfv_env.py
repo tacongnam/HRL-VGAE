@@ -105,10 +105,10 @@ class NFVEnvironment:
         if te is None:
             te = float(times[-1])
 
-        minimum = NFVEnvironment._res_query(times, values, ts)
-        for boundary in times:
-            if ts < float(boundary) < te:
-                minimum = min(minimum, NFVEnvironment._res_query(times, values, float(boundary)))
+        start_idx, end_idx = NFVEnvironment._res_range(times, ts, te)
+        minimum = values[start_idx]
+        for idx in range(start_idx + 1, end_idx):
+            minimum = min(minimum, values[idx])
         return float(minimum)
 
     @staticmethod
@@ -131,6 +131,21 @@ class NFVEnvironment:
             minimum = NFVEnvironment._res_interval_min(times, values, t_s, t_e)
             if minimum + delta < -1e-9:
                 raise ValueError("Resource overcommit: insufficient capacity for reservation interval.")
+        NFVEnvironment._res_apply_delta(times, values, t_s, t_e, delta)
+
+    @staticmethod
+    def _res_apply_delta(
+        times: List[float],
+        values: List[float],
+        t_start: float,
+        t_end: float,
+        delta: float,
+    ):
+        t_s = float(t_start)
+        t_e = float(t_end)
+        if t_e <= t_s or abs(delta) < 1e-9:
+            return
+        cur_s = NFVEnvironment._res_query(times, values, t_s)
         cur_e = NFVEnvironment._res_query(times, values, t_e)
         idx_s = bisect.bisect_left(times, t_s)
         if idx_s == len(times) or times[idx_s] != t_s:
@@ -144,10 +159,16 @@ class NFVEnvironment:
         end_idx = bisect.bisect_left(times, t_e)
         for i in range(start_idx, end_idx):
             values[i] += delta
+        for idx in sorted((end_idx, start_idx), reverse=True):
+            if 0 < idx < len(times) and abs(values[idx] - values[idx - 1]) < 1e-9:
+                times.pop(idx)
+                values.pop(idx)
 
     @staticmethod
-    def _res_range(times: List[float], t_start: float, t_end: float) -> Tuple[float, float]:
-        return float(t_start), float(t_end)
+    def _res_range(times: List[float], t_start: float, t_end: float) -> Tuple[int, int]:
+        start_idx = max(0, bisect.bisect_right(times, float(t_start)) - 1)
+        end_idx = max(start_idx + 1, bisect.bisect_left(times, float(t_end)))
+        return start_idx, end_idx
 
     @staticmethod
     def _release_resource_timeline(
@@ -466,14 +487,27 @@ class NFVEnvironment:
             e = adj[u][v]
             if bw > 0.0:
                 updates.append((e["_bw_times"], e["_bw_values"], link_start, link_end, bw))
+        update_counts = {}
+        for times, values, start, end, amount in updates:
+            key = id(times)
+            update_counts[key] = update_counts.get(key, 0) + 1
+
         staged = {}
         for times, values, start, end, amount in updates:
             key = id(times)
+            if update_counts[key] == 1:
+                continue
             if key not in staged:
                 staged[key] = (times, values, times.copy(), values.copy())
             _, _, simulated_times, simulated_values = staged[key]
             current = self._res_query(simulated_times, simulated_values, start)
             self._res_set(simulated_times, simulated_values, start, end, current - amount)
+
+        for times, values, start, end, amount in updates:
+            if update_counts[id(times)] != 1:
+                continue
+            self._res_apply_delta(times, values, start, end, -amount)
+
         for times, values, simulated_times, simulated_values in staged.values():
             times[:] = simulated_times
             values[:] = simulated_values

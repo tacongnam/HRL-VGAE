@@ -1,7 +1,10 @@
-import numpy as np
-import networkx as nx
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
+
+import networkx as nx
+import numpy as np
+
 from config import Config
 from utils.logger import ProgressMonitor
 
@@ -83,7 +86,12 @@ def scenario_cost_reference_bounds(env, requests: Iterable) -> Tuple[float, floa
     return 0.0, upper
 
 
-def cost_reference_bounds_for_paths(paths: Iterable[str], cfg: Config) -> Dict[str, Tuple[float, float]]:
+def cost_reference_bounds_for_paths(
+    paths: Iterable[str],
+    cfg: Config,
+    *,
+    log_progress: bool = True,
+) -> Dict[str, Tuple[float, float]]:
     """Build common cost bounds for each input folder/scenario.
 
     For evaluation files under data/test/<topology>/<distribution>/<difficulty>,
@@ -104,10 +112,15 @@ def cost_reference_bounds_for_paths(paths: Iterable[str], cfg: Config) -> Dict[s
     group_max: Dict[tuple, float] = {}
     requested_group: Dict[str, tuple] = {}
     candidate_paths = sorted(candidates)
-    with ProgressMonitor(
-        "SCENARIO_LOADING",
-        f"Computing cost reference bounds for {len(candidate_paths)} episode files",
-    ):
+    progress = (
+        ProgressMonitor(
+            "SCENARIO_LOADING",
+            f"Computing cost reference bounds for {len(candidate_paths)} episode files",
+        )
+        if log_progress
+        else nullcontext()
+    )
+    with progress:
         for path in candidate_paths:
             graph, requests, _, topology_id = parse_episode(str(path))
             env = NFVEnvironment(cfg)
