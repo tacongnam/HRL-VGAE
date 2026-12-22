@@ -107,8 +107,8 @@ def cost_reference_bounds_for_paths(paths: Iterable[str], cfg: Config) -> Dict[s
     with ProgressMonitor(
         "SCENARIO_LOADING",
         f"Computing cost reference bounds for {len(candidate_paths)} episode files",
-    ) as monitor:
-        for index, path in enumerate(candidate_paths, start=1):
+    ):
+        for path in candidate_paths:
             graph, requests, _, topology_id = parse_episode(str(path))
             env = NFVEnvironment(cfg)
             env.reset(graph, requests, topology_id=topology_id)
@@ -127,13 +127,6 @@ def cost_reference_bounds_for_paths(paths: Iterable[str], cfg: Config) -> Dict[s
             group_max[group] = max(group_max.get(group, 0.0), reference_max)
             if path in requested:
                 requested_group[str(path)] = group
-            monitor.report(
-                f"File: {path.name}",
-                current=index,
-                total=len(candidate_paths),
-                unit="files",
-            )
-
     return {
         path: (0.0, group_max[group])
         for path, group in requested_group.items()

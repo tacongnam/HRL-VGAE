@@ -46,6 +46,8 @@ from utils import (
     ProgressMonitor,
     log_event,
     format_elapsed,
+    log_training_episode,
+    log_evaluation_file,
 )
 from utils.experiment_metadata import (
     build_checkpoint_metadata,
@@ -1113,8 +1115,6 @@ def main():
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--passes-per-file", type=int, default=1)
     parser.add_argument("--warmup-epochs", type=int, default=2)
-    parser.add_argument("--log-interval-steps", type=int, default=25)
-    parser.add_argument("--log-interval-seconds", type=float, default=30.0)
     parser.add_argument("--resume-train", action="store_true")
     parser.add_argument("--save-replay-buffer", action="store_true")
     parser.add_argument("--verbose", action="store_true")
@@ -1350,16 +1350,10 @@ def main():
     with ProgressMonitor(
         "SCENARIO_LOADING",
         f"Parsing {len(paths_to_parse)} training and validation episodes",
-    ) as parse_monitor:
-        for index, path in enumerate(paths_to_parse, start=1):
+    ):
+        for path in paths_to_parse:
             cache = parsed_cache if path in train_paths else val_cache
             cache[path] = parse_episode(path)
-            parse_monitor.report(
-                f"Loaded {Path(path).name}",
-                current=index,
-                total=len(paths_to_parse),
-                unit="files",
-            )
     train_cost_bounds = cost_reference_bounds_for_paths(train_paths, cfg)
     val_cost_bounds = cost_reference_bounds_for_paths(val_paths, cfg) if val_paths else {}
 
@@ -1455,44 +1449,12 @@ def main():
                         if is_warmup:
                             hl_agent.epsilon, ll_agent.epsilon = 1.0, 1.0
 
-                        phase = "WARMUP" if is_warmup else "TRAIN"
                         scenario_name = _scenario_label(path)
-                        log_event(
-                            "ENV_INIT",
-                            f"Scenario: {scenario_name} | Episode: {global_ep}/{total_train_episodes}",
-                        )
                         env.reset(G, reqs, topology_id=topo_id)
                         env._episode_id = global_ep
                         ep_start = time.perf_counter()
 
-                        with ProgressMonitor(
-                            phase,
-                            f"Episode {global_ep}/{total_train_episodes} | Scenario: {scenario_name}",
-                            log_interval_steps=args.log_interval_steps,
-                            log_interval_seconds=args.log_interval_seconds,
-                        ) as episode_monitor:
-                            def report_training_progress(progress):
-                                request_total = progress["total_requests"]
-                                detail = (
-                                    f"Episode {global_ep}/{total_train_episodes} | "
-                                    f"Scenario: {scenario_name} | "
-                                    f"Accepted: {progress['accepted']} | "
-                                    f"Rejected: {progress['rejected']} | "
-                                    f"AR: {progress['acceptance_ratio']:.3f} | "
-                                    f"Cost: {progress['total_deploy_cost']:.2f} | "
-                                    f"VGAE updates: {progress['vgae_updates']} | "
-                                    f"HL updates: {progress['hl_updates']} | "
-                                    f"LL updates: {progress['ll_updates']} | "
-                                    f"Replay HL/LL: {progress['hl_buffer_size']}/"
-                                    f"{progress['ll_buffer_size']}"
-                                )
-                                episode_monitor.report(
-                                    detail,
-                                    current=progress["requests_processed"],
-                                    total=request_total,
-                                    unit="requests",
-                                )
-
+                        try:
                             stats = run_episode(
                                 env, vgae, hl_agent, ll_agent, vgae_optimizer, scalarizer, cfg, device,
                                 pareto_archive=pareto_archive, tracker=tracker, train=True,
@@ -1501,8 +1463,14 @@ def main():
                                 ll_frozen=ll_frozen,
                                 preference_updates_enabled=not is_warmup,
                                 cost_reference_bounds=train_cost_bounds[str(Path(path).resolve())],
-                                progress_callback=report_training_progress,
                             )
+                        except Exception as exc:
+                            log_event(
+                                "TRAIN",
+                                f"Episode {global_ep}/{total_train_episodes} | "
+                                f"Scenario: {scenario_name} | FAILED: {type(exc).__name__}: {exc}",
+                            )
+                            raise
 
                         if not is_warmup:
                             hl_agent.epsilon = max(cfg.qnet.eps_end, hl_agent.epsilon * eps_decay_per_ep)
@@ -1522,77 +1490,62 @@ def main():
                         total_deploy_cost += m.total_deploy_cost
                         last_train_ar = m.acceptance_ratio
                         last_train_cost = m.total_deploy_cost
-                        log_event(
-                            phase,
-                            f"Episode {global_ep}/{total_train_episodes} | Scenario: {scenario_name} | "
-                            f"Accepted: {m.accepted} | Rejected: {m.rejected} | "
-                            f"AR: {m.acceptance_ratio:.3f} | Cost: {m.total_deploy_cost:.2f} | "
-                            f"HV: N/A (not computed per episode) | Elapsed: {format_elapsed(episode_duration)} | "
-                            f"HL updates: {stats['hl_updates']} | LL updates: {stats['ll_updates']} | "
-                            f"VGAE loss: {m.vgae_loss:.4f}",
+                        log_training_episode(
+                            global_ep,
+                            total_train_episodes,
+                            scenario_name,
+                            m.accepted,
+                            m.rejected,
+                            m.acceptance_ratio,
+                            m.total_deploy_cost,
+                            episode_duration,
+                            time.perf_counter() - experiment_started,
+                            metrics=(
+                                f"HL reward: {m.hl_reward:.4f} | LL reward: {m.ll_reward:.4f} | "
+                                f"VGAE loss: {m.vgae_loss:.4f} | "
+                                f"HL loss: {m.hl_loss:.4f} | LL loss: {m.ll_loss:.4f}"
+                            ),
                         )
-                        pref = stats["preference_update"]
-                        pref_cost = pref["cost_per_accepted"]
-                        pref_cost_text = "N/A" if pref_cost is None else f"{pref_cost:.3f}"
-                        norm_cost = pref.get("normalized_cost")
-                        norm_cost_text = "N/A" if norm_cost is None else f"{norm_cost:.4f}"
-                        log_event(
-                            "PREFERENCE",
-                            f"Episode {global_ep} | "
-                            f"status={pref['status']} | reason={pref['reason']} | "
-                            f"called={pref['called']} | AR={pref['ar']:.3f} | "
-                            f"cost_per_accepted={pref_cost_text} | normalized_cost={norm_cost_text} "
-                            f"[{pref.get('cost_reference_min')},{pref.get('cost_reference_max')}] | "
-                            f"history={pref['ar_history_size']}/{pref['cost_history_size']} "
-                            f"(required={pref['required_history_size']}) | "
-                            f"theta={pref['theta_before']:.4f}->{pref['theta_after']:.4f} | "
-                            f"episode_w=({stats['w_accept']:.4f},{stats['w_cost']:.4f})->"
-                            f"({stats['post_w_accept']:.4f},{stats['post_w_cost']:.4f}) | "
-                            f"update_w=({pref['w_before'][0]:.4f},{pref['w_before'][1]:.4f})->"
-                            f"({pref['w_after'][0]:.4f},{pref['w_after'][1]:.4f}) | "
-                            f"delta_w_acc={pref['delta_w_acc']:+.5f} | "
-                            f"next_decision={pref['propagated_to_next_policy_decision']}",
-                        )
-
                 if val_paths and (not is_warmup or epoch == args.epochs):
                     prev_hl_eps, prev_ll_eps = hl_agent.epsilon, ll_agent.epsilon
                     hl_agent.epsilon, ll_agent.epsilon = 0.0, 0.0
                     val_ars, val_costs = [], []
                     try:
                         with torch.no_grad():
-                            for vp in val_paths:
+                            for val_index, vp in enumerate(val_paths, start=1):
                                 vG, vreqs, _, vtopo = val_cache[vp]
                                 env.reset(vG, vreqs, topology_id=vtopo)
                                 val_scenario = _scenario_label(vp)
                                 eval_start = time.perf_counter()
-                                with ProgressMonitor(
-                                    "EVAL",
-                                    f"Validation scenario: {val_scenario} | Seed: {DEFAULT_SEED}",
-                                    log_interval_steps=args.log_interval_steps,
-                                    log_interval_seconds=args.log_interval_seconds,
-                                ) as eval_monitor:
-                                    def report_validation_progress(progress):
-                                        detail = (
-                                            f"Scenario: {val_scenario} | Seed: {DEFAULT_SEED} | "
-                                            f"Accepted: {progress['accepted']} | "
-                                            f"Rejected: {progress['rejected']} | "
-                                            f"AR: {progress['acceptance_ratio']:.3f} | "
-                                            f"Cost: {progress['total_deploy_cost']:.2f}"
-                                        )
-                                        eval_monitor.report(
-                                            detail,
-                                            current=progress["requests_processed"],
-                                            total=progress["total_requests"],
-                                            unit="requests",
-                                        )
-
+                                try:
                                     vstats = run_episode(
                                         env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
                                         train=False,
                                         cost_reference_bounds=val_cost_bounds[str(Path(vp).resolve())],
-                                        progress_callback=report_validation_progress,
                                     )
-                                evaluation_duration += time.perf_counter() - eval_start
+                                except Exception as exc:
+                                    log_event(
+                                        "EVAL",
+                                        f"File {val_index}/{len(val_paths)} | {Path(vp).name} | "
+                                        f"{val_scenario} | FAILED: {type(exc).__name__}: {exc}",
+                                    )
+                                    raise
+                                file_duration = time.perf_counter() - eval_start
+                                evaluation_duration += file_duration
+                                accepted = int(vstats.get("accepted", 0))
+                                rejected = int(vstats.get("rejected", 0))
+                                log_evaluation_file(
+                                    val_index,
+                                    len(val_paths),
+                                    Path(vp).name,
+                                    val_scenario,
+                                    int(vstats.get("generated_requests", accepted + rejected)),
+                                    accepted,
+                                    rejected,
+                                    float(vstats["acceptance_ratio"]),
+                                    float(vstats["total_deploy_cost"]),
+                                    file_duration,
+                                )
                                 completed_scenarios.add(val_scenario)
                                 last_eval_ar = float(vstats["acceptance_ratio"])
                                 last_eval_cost = float(vstats["total_deploy_cost"])

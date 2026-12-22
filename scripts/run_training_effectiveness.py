@@ -25,10 +25,12 @@ from models import MNVGAE
 from scripts.train import run_episode, set_seeds
 from utils.pareto import ParetoScalarizer
 from utils.stats_agg import bootstrap_ci, descriptive_stats
-from utils.logger import ProgressMonitor, format_elapsed, log_event
+from utils.logger import format_elapsed, log_event
+
+_PROGRESS_STARTED_AT = time.perf_counter()
 
 
-def _run_monitored_episode(
+def _run_episode_with_progress_log(
     env,
     vgae,
     hl,
@@ -42,24 +44,33 @@ def _run_monitored_episode(
     detail: str,
     **kwargs,
 ):
-    with ProgressMonitor(stage, detail) as monitor:
-        def report_progress(progress):
-            monitor.report(
-                f"Accepted: {progress['accepted']} | Rejected: {progress['rejected']} | "
-                f"AR: {progress['acceptance_ratio']:.3f} | "
-                f"Cost: {progress['total_deploy_cost']:.2f} | "
-                f"VGAE updates: {progress['vgae_updates']} | "
-                f"HL updates: {progress['hl_updates']} | LL updates: {progress['ll_updates']}",
-                current=progress["requests_processed"],
-                total=progress["total_requests"],
-                unit="requests",
-            )
-
-        return run_episode(
-            env, vgae, hl, ll, vgae_opt, scalarizer, cfg, device,
-            progress_callback=report_progress,
-            **kwargs,
+    started_at = time.perf_counter()
+    try:
+        stats = run_episode(env, vgae, hl, ll, vgae_opt, scalarizer, cfg, device, **kwargs)
+    except Exception as exc:
+        log_event(stage, f"{detail} | FAILED: {type(exc).__name__}: {exc}")
+        raise
+    duration = time.perf_counter() - started_at
+    accepted = int(stats.get("accepted", 0))
+    rejected = int(stats.get("rejected", 0))
+    requests = int(stats.get("generated_requests", accepted + rejected))
+    if stage == "TRAIN":
+        log_event(
+            "TRAIN",
+            f"{detail} | Accepted: {accepted} | Rejected: {rejected} | "
+            f"AR: {stats['acceptance_ratio']:.3f} | Cost: {stats['total_deploy_cost']:.2f} | "
+            f"Duration: {format_elapsed(duration)} | "
+            f"Elapsed: {format_elapsed(time.perf_counter() - _PROGRESS_STARTED_AT)}",
         )
+    else:
+        log_event(
+            "EVAL",
+            f"Scenario COMPLETE | {detail} | Requests: {requests} | "
+            f"Accepted: {accepted} | Rejected: {rejected} | "
+            f"AR: {stats['acceptance_ratio']:.3f} | Cost: {stats['total_deploy_cost']:.2f} | "
+            f"Duration: {format_elapsed(duration)}",
+        )
+    return stats
 
 
 def _make_models(cfg: Config, device: torch.device, freeze_vgae: bool = False, freeze_rl: bool = False):
@@ -87,7 +98,7 @@ def _eval_once(cfg: Config, vgae, hl, ll, device: torch.device, eval_seed: int =
     hl.epsilon = 0.0
     ll.epsilon = 0.0
     t0 = time.perf_counter()
-    res = _run_monitored_episode(
+    res = _run_episode_with_progress_log(
         env, vgae, hl, ll, None, sc, cfg, device,
         stage="EVAL",
         detail=f"Evaluation scenario | Seed: {eval_seed}",
@@ -95,13 +106,6 @@ def _eval_once(cfg: Config, vgae, hl, ll, device: torch.device, eval_seed: int =
     )
     dt = time.perf_counter() - t0
     hl.epsilon, ll.epsilon = hl_eps, ll_eps
-    log_event(
-        "EVAL",
-        f"COMPLETE | Seed: {eval_seed} | Requests: {res.get('generated_requests', 0)} | "
-        f"Accepted: {res.get('accepted', 0)} | Rejected: {res.get('rejected', 0)} | "
-        f"AR: {res['acceptance_ratio']:.4f} | Cost: {res['total_deploy_cost']:.2f} | "
-        f"Elapsed: {format_elapsed(dt)}",
-    )
     return {
         "acc_ratio": float(res["acceptance_ratio"]),
         "deploy_cost": float(res["total_deploy_cost"]),
@@ -127,7 +131,7 @@ def run_exp1_trained_vs_untrained(cfg: Config, device: torch.device, out_dir: Pa
         t0 = time.perf_counter()
         for e in range(ep):
             env.reset()
-            _run_monitored_episode(
+            _run_episode_with_progress_log(
                 env, vgae, hl, ll, vgae_opt, sc, cfg, device,
                 stage="TRAIN" if not f_rl else "EVAL",
                 detail=f"Variant: {name} | Episode: {e + 1}/{ep}",
@@ -149,10 +153,9 @@ def run_exp2_convergence(cfg: Config, device: torch.device, out_dir: Path, epoch
     rows = []
     cum_time = 0.0
     for e in range(1, epochs + 1):
-        log_event("TRAIN", f"Convergence episode {e}/{epochs} START")
         t0 = time.perf_counter()
         env.reset()
-        tr = _run_monitored_episode(
+        tr = _run_episode_with_progress_log(
             env, vgae, hl, ll, vgae_opt, sc, cfg, device,
             stage="TRAIN",
             detail=f"Convergence episode {e}/{epochs}",
@@ -185,7 +188,7 @@ def run_exp3_budget(cfg: Config, device: torch.device, out_dir: Path, budgets: L
         t0 = time.perf_counter()
         for e in range(b):
             env.reset()
-            _run_monitored_episode(
+            _run_episode_with_progress_log(
                 env, vgae, hl, ll, vgae_opt, sc, cfg, device,
                 stage="TRAIN",
                 detail=f"Budget: {b} | Episode: {e + 1}/{b}",
@@ -212,7 +215,7 @@ def run_exp5_multiseed(cfg: Config, device: torch.device, out_dir: Path, seeds: 
         t0 = time.perf_counter()
         for e in range(epochs):
             env.reset()
-            _run_monitored_episode(
+            _run_episode_with_progress_log(
                 env, vgae, hl, ll, vgae_opt, sc, cfg_run, device,
                 stage="TRAIN",
                 detail=f"Seed: {s} | Episode: {e + 1}/{epochs}",
@@ -244,7 +247,7 @@ def run_exp6_cost_vs_perf(cfg: Config, device: torch.device, out_dir: Path, epoc
     t0 = time.perf_counter()
     for e in range(epochs):
         env.reset()
-        _run_monitored_episode(
+        _run_episode_with_progress_log(
             env, vgae, hl, ll, vgae_opt, sc, cfg, device,
             stage="TRAIN",
             detail=f"Cost-performance episode {e + 1}/{epochs}",
@@ -281,6 +284,8 @@ def _write_csv(path: Path, rows: List[Dict]):
 
 
 def main():
+    global _PROGRESS_STARTED_AT
+    _PROGRESS_STARTED_AT = time.perf_counter()
     experiment_started = time.perf_counter()
     p = argparse.ArgumentParser(description="HRL-VGAE Training Effectiveness Experiments")
     p.add_argument("--exp", choices=["exp1", "exp2", "exp3", "exp5", "exp6", "all"], default="all")

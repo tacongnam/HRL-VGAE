@@ -699,22 +699,12 @@ def main():
     with ProgressMonitor(
         "DATA_GENERATION",
         f"Generating {args.num_episodes} episodes into {args.out_dir}",
-    ) as monitor:
+    ):
         for ep in range(args.num_episodes):
             ep_seed = int(master_rng.integers(0, 2**31))
             out_path = os.path.join(args.out_dir, f"episode_{ep:04d}.json")
             if os.path.isfile(out_path):
                 _require_reusable_episode(out_path, R_existing, args.sim_duration)
-                log_event(
-                    "DATA_GENERATION",
-                    f"Episode {ep + 1}/{args.num_episodes} | Reusing {os.path.basename(out_path)}",
-                )
-                monitor.report(
-                    "Reusing existing episode",
-                    current=ep + 1,
-                    total=args.num_episodes,
-                    unit="episodes",
-                )
                 continue
             ep_rng = np.random.default_rng(ep_seed)
             R = generate_requests(
@@ -738,17 +728,6 @@ def main():
                     log_event("WARNING", f"Generated episode differs from source scenario: {reason}")
             with open(out_path, "x", encoding="utf-8") as f:
                 json.dump(episode, f, indent=2)
-            log_event(
-                "DATA_GENERATION",
-                f"Episode {ep + 1}/{args.num_episodes} | Requests: {len(R)} | "
-                f"Seed: {ep_seed} | File: {os.path.basename(out_path)}",
-            )
-            monitor.report(
-                f"Generated requests: {len(R)}",
-                current=ep + 1,
-                total=args.num_episodes,
-                unit="episodes",
-            )
 
     log_event(
         "DATA_GENERATION",

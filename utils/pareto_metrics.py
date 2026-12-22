@@ -227,19 +227,13 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
     with ProgressMonitor(
         "PARETO",
         f"Extracting Pareto fronts and metrics for {len(ordered_groups)} scenario/episode groups",
-    ) as monitor:
-        for index, ((scenario, episode), records) in enumerate(ordered_groups, start=1):
+    ):
+        for (scenario, episode), records in ordered_groups:
             episode_result = _episode_metrics(
                 records, bounds, reference, ref_front, hv_min_reference
             )
             episode_result.update({"scenario_id": scenario, "episode_id": episode})
             per_episode.append(episode_result)
-            monitor.report(
-                f"Scenario: {scenario} | Episode: {episode}",
-                current=index,
-                total=len(ordered_groups),
-                unit="groups",
-            )
 
     def aggregate(episodes, field, empty_value=0.0):
         eligible = [
@@ -251,15 +245,11 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
 
     scenario_summaries = []
     scenario_ids = sorted({episode["scenario_id"] for episode in per_episode})
-    log_event(
-        "AGGREGATION",
-        f"START | Aggregating {len(per_episode)} episodes across {len(scenario_ids)} scenarios",
-    )
     with ProgressMonitor(
         "AGGREGATION",
         f"Aggregating per-scenario results ({len(scenario_ids)} scenarios)",
-    ) as monitor:
-        for index, scenario in enumerate(scenario_ids, start=1):
+    ):
+        for scenario in scenario_ids:
             episodes = [episode for episode in per_episode if episode["scenario_id"] == scenario]
             included_count = sum(_is_aggregation_eligible(episode) for episode in episodes)
             scenario_summaries.append({
@@ -280,30 +270,18 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
                 "hypervolume_macro_average": aggregate(episodes, "hypervolume"),
                 "hv_min_macro_average": aggregate(episodes, "hv_min"),
             })
-            monitor.report(
-                f"Scenario: {scenario}",
-                current=index,
-                total=len(scenario_ids),
-                unit="scenarios",
-            )
 
     union_front = []
     with ProgressMonitor(
         "PARETO",
         f"Combining eligible episode fronts ({len(per_episode)} episodes)",
-    ) as monitor:
-        for index, episode in enumerate(per_episode, start=1):
+    ):
+        for episode in per_episode:
             if _is_aggregation_eligible(episode):
                 union_front.extend(
                     (point["acc_ratio"], -point["normalized_cost"])
                     for point in episode["pareto_front"]
                 )
-            monitor.report(
-                f"Episode: {episode['episode_id']}",
-                current=index,
-                total=len(per_episode),
-                unit="episodes",
-            )
     if union_front:
         with ProgressMonitor("PARETO", f"Extracting union front from {len(union_front)} points"):
             union_front = pareto_front(union_front)
@@ -379,16 +357,10 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
         with ProgressMonitor(
             "AGGREGATION",
             f"Computing baseline metrics for {len(base_groups)} episode groups",
-        ) as monitor:
-            for index, (key, records) in enumerate(base_groups.items(), start=1):
+        ):
+            for key, records in base_groups.items():
                 base_episode_metrics[key] = _episode_metrics(
                     records, base_bounds, reference, None, hv_min_reference
-                )
-                monitor.report(
-                    f"Scenario: {key[0]} | Episode: {key[1]}",
-                    current=index,
-                    total=len(base_groups),
-                    unit="groups",
                 )
         coverage_ab = []
         coverage_ba = []

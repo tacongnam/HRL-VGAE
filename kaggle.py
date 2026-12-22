@@ -123,10 +123,6 @@ def run_cmd(cmd: Sequence[str]) -> int:
             raise RuntimeError(f"Failed to capture subprocess output: {command}")
         for line in proc.stdout:
             print(line, end="", flush=True)
-            monitor_detail = line.strip()
-            if monitor_detail:
-                # Child output is live progress, but its counters remain owned by the child.
-                monitor.set_stage("SUBPROCESS", f"Command: {cmd[0]} | {monitor_detail[:240]}")
         return_code = proc.wait()
         if return_code != 0:
             monitor.finish(RuntimeError(f"Subprocess exited with code {return_code}"))
@@ -308,17 +304,11 @@ def _compute_cross_mo_for_scans(
     with ProgressMonitor(
         "PARETO",
         f"Extracting fronts for {len(scans)} experiment scans",
-    ) as monitor:
-        for index, (exp_id, scan) in enumerate(scans.items(), start=1):
+    ):
+        for exp_id, scan in scans.items():
             ps = build_pareto_set_from_scan(scan)
             if ps.shape[0] > 0:
                 all_sets[exp_id] = ps
-            monitor.report(
-                f"Experiment: {exp_id}",
-                current=index,
-                total=len(scans),
-                unit="scans",
-            )
     if not all_sets:
         return {}, None
 
@@ -342,8 +332,8 @@ def _compute_cross_mo_for_scans(
     with ProgressMonitor(
         "PARETO",
         f"Computing cross-method metrics for {len(all_sets)} fronts",
-    ) as monitor:
-        for index, (exp_name, ps) in enumerate(all_sets.items(), start=1):
+    ):
+        for exp_name, ps in all_sets.items():
             pts_max = np.column_stack([ps[:, 0], -ps[:, 1]])
             hv_raw = float(compute_hypervolume(non_dominated_2d_fast(pts_max), raw_ref))
             ps_norm = normalize_pareto_objectives(ps, cost_min, cost_max)
@@ -360,12 +350,6 @@ def _compute_cross_mo_for_scans(
                 "cost_reference_min": shared_reference[0],
                 "cost_reference_max": shared_reference[1],
             }
-            monitor.report(
-                f"Experiment: {exp_name}",
-                current=index,
-                total=len(all_sets),
-                unit="fronts",
-            )
 
     return per_exp, ref_point_info
 
@@ -908,23 +892,15 @@ def main():
     experiments = [(t, a, d) for t in topologies for a in allocations for d in difficulties]
     total_exps = len(experiments)
 
-    log_event("SCENARIO_LOADING", f"START | Preparing test episodes for {total_exps} instances")
     shared_episodes: Dict[Tuple[str, str, str], List[Path]] = {}
     with ProgressMonitor(
         "SCENARIO_LOADING",
         f"Preparing shared test episodes for {total_exps} scenarios",
-    ) as monitor:
-        for scenario_index, (topology, allocation, difficulty) in enumerate(experiments, start=1):
+    ):
+        for topology, allocation, difficulty in experiments:
             key = (topology, allocation, difficulty)
             shared_episodes[key] = ensure_shared_test_episodes(
                 topology, allocation, difficulty, testcase_dir, test_root
-            )
-            monitor.report(
-                f"Scenario: {topology}_{allocation}_{difficulty} | "
-                f"Episodes: {len(shared_episodes[key])}",
-                current=scenario_index,
-                total=total_exps,
-                unit="scenarios",
             )
 
     succeeded, failed = [], []

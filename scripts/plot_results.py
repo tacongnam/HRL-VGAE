@@ -10,7 +10,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from utils.logger import ProgressMonitor, log_event
+from utils.logger import log_event
 from typing import Any, Dict, List, Optional
 
 import matplotlib
@@ -485,48 +485,39 @@ def plot_results_tree(results_root: str, out_root: str, logs_root: str = ""):
         log_event("WARNING", f"No experiment folders under {root}")
         return
 
-    with ProgressMonitor("PLOT", f"Plotting {len(subdirs)} experiment folders from {root}") as monitor:
-        for index, exp_dir in enumerate(subdirs, start=1):
-            name = exp_dir.name
-            out_dir = out_root_p / name
-            log_event("PLOT", f"Experiment {index}/{len(subdirs)} START | {name}")
+    for exp_dir in subdirs:
+        name = exp_dir.name
+        out_dir = out_root_p / name
 
-            screen = exp_dir / "screen_ar_cost.json"
-            pareto = exp_dir / "pareto_front.json"
-            hv = exp_dir / "hv_result.json"
-            summary = exp_dir / "summary.json"
+        screen = exp_dir / "screen_ar_cost.json"
+        pareto = exp_dir / "pareto_front.json"
+        hv = exp_dir / "hv_result.json"
+        summary = exp_dir / "summary.json"
 
-            if screen.is_file():
-                plot_screening(
-                    str(screen),
-                    str(out_dir),
-                    summary_json=str(summary) if summary.is_file() else "",
-                )
-            if pareto.is_file():
-                plot_pareto_front(
-                    str(pareto),
-                    str(out_dir),
-                    hv_json=str(hv) if hv.is_file() else "",
-                )
-            if hv.is_file() or summary.is_file():
-                plot_metrics_card(
-                    hv_json=str(hv) if hv.is_file() else "",
-                    summary_json=str(summary) if summary.is_file() else "",
-                    out_dir=str(out_dir),
-                )
-
-            if logs_root:
-                csv_path = Path(logs_root) / f"{name}.csv"
-                if csv_path.is_file():
-                    rows = load_csv(str(csv_path))
-                    plot_training(rows, str(out_dir))
-            log_event("PLOT", f"Experiment {index}/{len(subdirs)} COMPLETE | {name}")
-            monitor.report(
-                f"Experiment: {name}",
-                current=index,
-                total=len(subdirs),
-                unit="experiments",
+        if screen.is_file():
+            plot_screening(
+                str(screen),
+                str(out_dir),
+                summary_json=str(summary) if summary.is_file() else "",
             )
+        if pareto.is_file():
+            plot_pareto_front(
+                str(pareto),
+                str(out_dir),
+                hv_json=str(hv) if hv.is_file() else "",
+            )
+        if hv.is_file() or summary.is_file():
+            plot_metrics_card(
+                hv_json=str(hv) if hv.is_file() else "",
+                summary_json=str(summary) if summary.is_file() else "",
+                out_dir=str(out_dir),
+            )
+
+        if logs_root:
+            csv_path = Path(logs_root) / f"{name}.csv"
+            if csv_path.is_file():
+                rows = load_csv(str(csv_path))
+                plot_training(rows, str(out_dir))
 
 
 METHOD_COLORS = {

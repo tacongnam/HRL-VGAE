@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from config import Config
 from models import MNVGAE
 from data import parse_episode, get_node_features_from_graph
-from utils.logger import ProgressMonitor, log_event
+from utils.logger import ProgressMonitor
 
 
 def set_seeds(seed: int):
@@ -48,11 +48,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=str, default="pretrained_vgae.pt")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--log-interval-epochs", type=int, default=10)
-    parser.add_argument("--log-interval-seconds", type=float, default=30.0)
     args = parser.parse_args()
 
-    log_event("PRETRAIN", f"START | VGAE pretraining | Epochs: {args.epochs} | Seed: {args.seed}")
     set_seeds(args.seed)
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -97,9 +94,7 @@ def main():
     with ProgressMonitor(
         "PRETRAIN",
         f"Optimizing VGAE for {args.epochs} epochs",
-        log_interval_steps=args.log_interval_epochs,
-        log_interval_seconds=args.log_interval_seconds,
-    ) as monitor:
+    ):
         for epoch in range(1, args.epochs + 1):
             optimizer.zero_grad()
             z_nodes, _, mu, logvar = vgae(x, ei, graph_id=None, update_temporal=False)
@@ -113,14 +108,6 @@ def main():
                 best_loss = loss.item()
                 best_epoch = epoch
                 best_state_dict = {k: v.cpu().clone() for k, v in vgae.state_dict().items()}
-            monitor.report(
-                f"Loss: {loss.item():.6f} | "
-                f"Recon: {recon.item():.6f} | KL: {kl.item():.6f}",
-                current=epoch,
-                total=args.epochs,
-                unit="epochs",
-            )
-
     out_dir = os.path.dirname(os.path.abspath(args.out))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -143,8 +130,5 @@ def main():
             },
             args.out,
         )
-    log_event("PRETRAIN", f"Checkpoint saved: {args.out} | Best epoch: {best_epoch} | Best loss: {best_loss:.6f}")
-
-
 if __name__ == "__main__":
     main()

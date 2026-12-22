@@ -60,23 +60,17 @@ def main():
         export_markdown_report(comparative, ablation_rows, records, out_dir / "research_summary.md")
 
     metrics = list(METRIC_META.items())
-    with ProgressMonitor("REPORT", f"Plotting {len(metrics)} metric comparisons") as monitor:
-        for index, (metric_key, meta) in enumerate(metrics, start=1):
+    with ProgressMonitor("REPORT", f"Plotting {len(metrics)} metric comparisons"):
+        for metric_key, meta in metrics:
             arrow = "↑" if meta["higher_better"] else "↓"
             plot_metric_comparison(comparative, metric_key, f"{meta['label']} ({arrow})", str(fig_dir), formats=args.formats)
-            monitor.report(
-                f"Metric: {metric_key}",
-                current=index,
-                total=len(metrics),
-                unit="plots",
-            )
 
     by_inst = {}
     for r in records:
         by_inst.setdefault(r["base_instance"], []).append(r)
     instances = sorted(by_inst.items())
-    with ProgressMonitor("REPORT", f"Plotting {len(instances)} experiment instances") as monitor:
-        for index, (inst, inst_records) in enumerate(instances, start=1):
+    with ProgressMonitor("REPORT", f"Plotting {len(instances)} experiment instances"):
+        for inst, inst_records in instances:
             inst_fig_dir = fig_dir / inst
             mo_path = results_root / f"{inst}_mo_indicators.json"
             plot_comparative_pareto(
@@ -86,12 +80,6 @@ def main():
                 formats=args.formats,
             )
             plot_training_convergence(inst, inst_records, str(inst_fig_dir), window=args.window, formats=args.formats)
-            monitor.report(
-                f"Instance: {inst}",
-                current=index,
-                total=len(instances),
-                unit="instances",
-            )
 
     log_event("REPORT", f"COMPLETE | {len(records)} runs analyzed | Results: {out_dir.resolve()}")
 

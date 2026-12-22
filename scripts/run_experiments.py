@@ -26,31 +26,23 @@ from env import NFVEnvironment
 from models import MNVGAE
 from experiment_config import load_experiment_config, resolve_checkpoint, resolve_scenario
 from scripts.evaluate import _freeze_module, _load_checkpoint, _resolve_device
-from scripts.train import run_episode, set_seeds
+from scripts.train import _scenario_label, run_episode, set_seeds
 from utils import (
     AdaptivePreferenceController,
     ParetoScalarizer,
     cost_reference_bounds_for_paths,
 )
-from utils.logger import ProgressMonitor, log_event, format_elapsed
+from utils.logger import (
+    ProgressMonitor,
+    log_event,
+    format_elapsed,
+    log_evaluation_file,
+)
 
 TOPOLOGIES = ("NSF", "CONUS", "COGENT")
 DISTRIBUTIONS = ("Uniform", "Rural", "Urban", "Centers")
 WORKLOADS = ("Easy", "Normal", "Hard")
 DEFAULT_SEED = 42
-
-
-def _report_episode_progress(monitor, progress):
-    monitor.report(
-        f"Accepted: {progress['accepted']} | Rejected: {progress['rejected']} | "
-        f"AR: {progress['acceptance_ratio']:.3f} | "
-        f"Cost: {progress['total_deploy_cost']:.2f} | "
-        f"VGAE updates: {progress['vgae_updates']} | "
-        f"HL updates: {progress['hl_updates']} | LL updates: {progress['ll_updates']}",
-        current=progress["requests_processed"],
-        total=progress["total_requests"],
-        unit="requests",
-    )
 
 
 def get_git_commit() -> Optional[str]:
@@ -156,29 +148,40 @@ def _select_validation_weight(
             ll_agent._tie_rng = random.Random(DEFAULT_SEED + 1)
             env = NFVEnvironment(cfg)
             env.reset(G, reqs, topology_id=topo_id)
-            with ProgressMonitor(
-                "EVAL",
-                f"Validation scenario | Seed: {DEFAULT_SEED} | "
-                f"Weight candidate: {candidate_index}/{len(candidates)}",
-            ) as monitor:
+            evaluation_started = time.perf_counter()
+            try:
                 st = run_episode(
                     env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
                     train=False, fixed_weight=(w, 1.0 - w),
                     cost_reference_bounds=cost_bounds,
-                    progress_callback=lambda progress: _report_episode_progress(
-                        monitor, progress
-                    ),
                 )
+            except Exception as exc:
+                log_event(
+                    "EVAL",
+                    f"File {candidate_index}/{len(candidates)} | "
+                    f"{Path(val_episode_path).name} | {_scenario_label(val_episode_path)} | "
+                    f"FAILED: {type(exc).__name__}: {exc}",
+                )
+                raise
             ar = float(st["acceptance_ratio"])
             cpa = float(st["avg_cost_per_accepted"])
+            accepted = int(st.get("accepted", 0))
+            rejected = int(st.get("rejected", 0))
+            log_evaluation_file(
+                candidate_index,
+                len(candidates),
+                Path(val_episode_path).name,
+                f"{_scenario_label(val_episode_path)} | Weight: ({w:.2f}, {1.0 - w:.2f})",
+                int(st.get("generated_requests", accepted + rejected)),
+                accepted,
+                rejected,
+                ar,
+                float(st["total_deploy_cost"]),
+                time.perf_counter() - evaluation_started,
+            )
             target_ar = cfg.pareto.target_ar if cfg.pareto.target_ar is not None else 0.8
             budget = cfg.pareto.cost_budget if cfg.pareto.cost_budget is not None else max(1.0, cpa)
             score = ar - max(0.0, target_ar - ar) - 0.1 * max(0.0, (cpa - budget) / max(1.0, budget))
-            log_event(
-                "EVAL",
-                f"Validation weight {candidate_index}/{len(candidates)} | "
-                f"w_accept={w:.2f} | AR={ar:.4f} | Cost/request={cpa:.2f} | Score={score:.4f}",
-            )
             if score > best_score:
                 best_score, best_w = score, w
     return float(best_w)
@@ -199,6 +202,8 @@ def _run_single_method_eval(
     ablated_component: str = "",
     checkpoint_ablation: Optional[str] = None,
     allow_legacy_metadata: bool = False,
+    file_index: int = 1,
+    total_files: int = 1,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     cfg_run = Config()
     cfg_run.network = cfg.network
@@ -261,20 +266,24 @@ def _run_single_method_eval(
         scalarizer.controller.set_weight(float(fixed_weight[0]))
 
     t0 = time.perf_counter()
-    with torch.no_grad(), ProgressMonitor(
-        "EVAL",
-        f"Scenario: {Path(scenario_path).parent.name} | Method: {method_name} | "
-        f"Seed: {DEFAULT_SEED}",
-    ) as monitor:
-        stats = run_episode(
-            env, vgae, hl_agent, ll_agent, None, scalarizer, cfg_run, device,
-            train=False,
-            fixed_weight=fixed_weight,
-            online_adaptation=online_adaptation,
-            adaptation_window_size=window_size,
-            cost_reference_bounds=cost_bounds,
-            progress_callback=lambda progress: _report_episode_progress(monitor, progress),
+    try:
+        with torch.no_grad():
+            stats = run_episode(
+                env, vgae, hl_agent, ll_agent, None, scalarizer, cfg_run, device,
+                train=False,
+                fixed_weight=fixed_weight,
+                online_adaptation=online_adaptation,
+                adaptation_window_size=window_size,
+                cost_reference_bounds=cost_bounds,
+            )
+    except Exception as exc:
+        log_event(
+            "EVAL",
+            f"File {file_index}/{total_files} | {Path(scenario_path).name} | "
+            f"{_scenario_label(scenario_path)} | "
+            f"FAILED: {type(exc).__name__}: {exc}",
         )
+        raise
     exec_time = time.perf_counter() - t0
 
     accepted = int(stats["accepted"])
@@ -320,11 +329,17 @@ def _run_single_method_eval(
         **adapt_metrics,
         "status": "ok",
     }
-    log_event(
-        "EVAL",
-        f"Scenario COMPLETE | {Path(scenario_path).parent.name} | Method: {method_name} | "
-        f"Accepted: {accepted} | Rejected: {rejected} | AR: {row['acceptance_ratio']:.4f} | "
-        f"Cost: {total_cost:.2f} | Elapsed: {format_elapsed(exec_time)}",
+    log_evaluation_file(
+        file_index,
+        total_files,
+        Path(scenario_path).name,
+        f"{_scenario_label(scenario_path)} | Method: {method_name}",
+        generated,
+        accepted,
+        rejected,
+        row["acceptance_ratio"],
+        total_cost,
+        exec_time,
     )
     return row, win_logs
 
@@ -523,10 +538,6 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
 
     log_event("EVAL", f"START | Full evaluation | Scenarios: {len(scenarios)} | Seed: {DEFAULT_SEED}")
     for scenario_index, (topo, dist, wl, key) in enumerate(scenarios, start=1):
-        log_event(
-            "EVAL",
-            f"Scenario {scenario_index}/{len(scenarios)} START | {key}",
-        )
         scen_path = resolve_scenario_path(topo, dist, wl)
         ckpt_path = (
             args.checkpoint_template.format(
@@ -550,7 +561,11 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
                 "workload": wl,
                 "status": f"failed: {err}",
             })
-            log_event("EVAL", f"Scenario {scenario_index}/{len(scenarios)} FAILED | {key} | {err}")
+            log_event(
+                "EVAL",
+                f"File {scenario_index}/{len(scenarios)} | {Path(scen_path).name} | "
+                f"{_scenario_label(scen_path)} | FAILED: {err}",
+            )
             continue
 
         row, wlogs = _run_single_method_eval(
@@ -565,6 +580,8 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
             window_size=args.window_size,
             reset_weight=(cfg.pareto.controller_mode == "adaptive" and args.online_adaptation),
             allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
+            file_index=scenario_index,
+            total_files=len(scenarios),
         )
         row["topology"] = topo
         row["distribution"] = dist
@@ -586,7 +603,6 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
                 "config": asdict(cfg),
             },
         )
-        log_event("EVAL", f"Scenario {scenario_index}/{len(scenarios)} COMPLETE | {key}")
 
     _write_csv(os.path.join(base_dir, "summary_36_scenarios.csv"), summary_rows)
     log_event(
