@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from config import Config
 from models import MNVGAE
 from data import parse_episode, get_node_features_from_graph
+from utils.logger import ProgressMonitor, log_event
 
 
 def set_seeds(seed: int):
@@ -47,8 +48,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=str, default="pretrained_vgae.pt")
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--log-interval-epochs", type=int, default=10)
+    parser.add_argument("--log-interval-seconds", type=float, default=30.0)
     args = parser.parse_args()
 
+    log_event("PRETRAIN", f"START | VGAE pretraining | Epochs: {args.epochs} | Seed: {args.seed}")
     set_seeds(args.seed)
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -56,27 +60,28 @@ def main():
         device = torch.device("cpu" if (args.device.startswith("cuda") and not torch.cuda.is_available()) else args.device)
     cfg = Config()
 
-    G, _, _, topology_id = parse_episode(args.episode)
-    num_nodes = G.number_of_nodes()
+    with ProgressMonitor("SCENARIO_LOADING", f"Loading pretraining episode: {args.episode}"):
+        G, _, _, topology_id = parse_episode(args.episode)
+        num_nodes = G.number_of_nodes()
 
-    x = torch.tensor(
-        get_node_features_from_graph(G, cfg.vgae.d_in),
-        dtype=torch.float32,
-        device=device,
-    )
-    edges = list(G.edges())
-    ei = (
-        torch.tensor(
-            [
-                [u for u, v in edges] + [v for u, v in edges],
-                [v for u, v in edges] + [u for u, v in edges],
-            ],
-            dtype=torch.long,
+        x = torch.tensor(
+            get_node_features_from_graph(G, cfg.vgae.d_in),
+            dtype=torch.float32,
             device=device,
         )
-        if edges
-        else torch.zeros((2, 0), dtype=torch.long, device=device)
-    )
+        edges = list(G.edges())
+        ei = (
+            torch.tensor(
+                [
+                    [u for u, v in edges] + [v for u, v in edges],
+                    [v for u, v in edges] + [u for u, v in edges],
+                ],
+                dtype=torch.long,
+                device=device,
+            )
+            if edges
+            else torch.zeros((2, 0), dtype=torch.long, device=device)
+        )
 
     vgae = MNVGAE(cfg).to(device)
     static_params = [
@@ -89,46 +94,56 @@ def main():
     best_state_dict = None
     best_epoch = 0
 
-    for epoch in range(1, args.epochs + 1):
-        optimizer.zero_grad()
-        z_nodes, _, mu, logvar = vgae(x, ei, graph_id=None, update_temporal=False)
-        recon = recon_loss_sampled(z_nodes, ei, num_nodes, args.neg_ratio, device)
-        kl = vgae.kl_loss(mu, logvar)
-        loss = recon + kl
-        loss.backward()
-        optimizer.step()
+    with ProgressMonitor(
+        "PRETRAIN",
+        f"Optimizing VGAE for {args.epochs} epochs",
+        log_interval_steps=args.log_interval_epochs,
+        log_interval_seconds=args.log_interval_seconds,
+    ) as monitor:
+        for epoch in range(1, args.epochs + 1):
+            optimizer.zero_grad()
+            z_nodes, _, mu, logvar = vgae(x, ei, graph_id=None, update_temporal=False)
+            recon = recon_loss_sampled(z_nodes, ei, num_nodes, args.neg_ratio, device)
+            kl = vgae.kl_loss(mu, logvar)
+            loss = recon + kl
+            loss.backward()
+            optimizer.step()
 
-        if loss.item() < best_loss:
-            best_loss = loss.item()
-            best_epoch = epoch
-            best_state_dict = {k: v.cpu().clone() for k, v in vgae.state_dict().items()}
-        if epoch % 10 == 0 or epoch == 1:
-            print(
-                f"  Epoch {epoch:4d}/{args.epochs} | loss={loss.item():.6f} (recon={recon.item():.6f} kl={kl.item():.6f})"
+            if loss.item() < best_loss:
+                best_loss = loss.item()
+                best_epoch = epoch
+                best_state_dict = {k: v.cpu().clone() for k, v in vgae.state_dict().items()}
+            monitor.report(
+                f"Loss: {loss.item():.6f} | "
+                f"Recon: {recon.item():.6f} | KL: {kl.item():.6f}",
+                current=epoch,
+                total=args.epochs,
+                unit="epochs",
             )
 
     out_dir = os.path.dirname(os.path.abspath(args.out))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    torch.save(
-        {
-            "vgae": (
-                best_state_dict if best_state_dict is not None else vgae.state_dict()
-            ),
-            "pretrain_cfg": {
-                "d_in": cfg.vgae.d_in,
-                "d_hidden": cfg.vgae.d_hidden,
-                "d_latent": cfg.vgae.d_latent,
-                "temporal": cfg.vgae.temporal,
+    with ProgressMonitor("CHECKPOINT", f"Saving pretrained VGAE: {args.out}"):
+        torch.save(
+            {
+                "vgae": (
+                    best_state_dict if best_state_dict is not None else vgae.state_dict()
+                ),
+                "pretrain_cfg": {
+                    "d_in": cfg.vgae.d_in,
+                    "d_hidden": cfg.vgae.d_hidden,
+                    "d_latent": cfg.vgae.d_latent,
+                    "temporal": cfg.vgae.temporal,
+                },
+                "topology_id": topology_id,
+                "epochs": args.epochs,
+                "best_epoch": best_epoch,
+                "best_loss": best_loss,
             },
-            "topology_id": topology_id,
-            "epochs": args.epochs,
-            "best_epoch": best_epoch,
-            "best_loss": best_loss,
-        },
-        args.out,
-    )
-    print(f"Pretrained VGAE saved → {args.out}")
+            args.out,
+        )
+    log_event("PRETRAIN", f"Checkpoint saved: {args.out} | Best epoch: {best_epoch} | Best loss: {best_loss:.6f}")
 
 
 if __name__ == "__main__":

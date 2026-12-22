@@ -20,6 +20,7 @@ from utils.stats_agg import (
     export_summary_csv,
     load_experiment_records,
 )
+from utils.logger import ProgressMonitor, log_event
 
 
 def main():
@@ -32,6 +33,7 @@ def main():
     parser.add_argument("--window", type=int, default=5)
     args = parser.parse_args()
 
+    log_event("REPORT", "START | Generating experiment report")
     results_root = Path(args.results_root)
     logs_root = Path(args.logs_root) if args.logs_root else None
     out_dir = Path(args.out)
@@ -39,40 +41,59 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     fig_dir.mkdir(parents=True, exist_ok=True)
 
-    records = load_experiment_records(results_root, logs_root=logs_root)
+    with ProgressMonitor("REPORT", f"Loading experiment records from {results_root}"):
+        records = load_experiment_records(results_root, logs_root=logs_root)
     if not records:
-        print(f"[WARN] No experiment records found under {results_root}")
+        log_event("WARNING", f"No experiment records found under {results_root}")
         return
-    comparative = build_comparative_analysis(records)
-    ablation_rows = build_ablation_contributions(comparative, reference="HRL-VGAE")
+    with ProgressMonitor("AGGREGATION", f"Analyzing {len(records)} experiment records"):
+        comparative = build_comparative_analysis(records)
+        ablation_rows = build_ablation_contributions(comparative, reference="HRL-VGAE")
 
-    (out_dir / "comparative_stats.json").write_text(json.dumps({
-        "comparative": comparative,
-        "ablation_contributions": ablation_rows,
-    }, indent=2, allow_nan=False))
-    export_summary_csv(comparative, out_dir / "comparative_summary.csv")
-    export_latex_tables(comparative, out_dir / "tables.tex")
-    export_markdown_report(comparative, ablation_rows, records, out_dir / "research_summary.md")
+    with ProgressMonitor("REPORT", f"Writing report files under {out_dir}"):
+        (out_dir / "comparative_stats.json").write_text(json.dumps({
+            "comparative": comparative,
+            "ablation_contributions": ablation_rows,
+        }, indent=2, allow_nan=False))
+        export_summary_csv(comparative, out_dir / "comparative_summary.csv")
+        export_latex_tables(comparative, out_dir / "tables.tex")
+        export_markdown_report(comparative, ablation_rows, records, out_dir / "research_summary.md")
 
-    for metric_key, meta in METRIC_META.items():
-        arrow = "↑" if meta["higher_better"] else "↓"
-        plot_metric_comparison(comparative, metric_key, f"{meta['label']} ({arrow})", str(fig_dir), formats=args.formats)
+    metrics = list(METRIC_META.items())
+    with ProgressMonitor("REPORT", f"Plotting {len(metrics)} metric comparisons") as monitor:
+        for index, (metric_key, meta) in enumerate(metrics, start=1):
+            arrow = "↑" if meta["higher_better"] else "↓"
+            plot_metric_comparison(comparative, metric_key, f"{meta['label']} ({arrow})", str(fig_dir), formats=args.formats)
+            monitor.report(
+                f"Metric: {metric_key}",
+                current=index,
+                total=len(metrics),
+                unit="plots",
+            )
 
     by_inst = {}
     for r in records:
         by_inst.setdefault(r["base_instance"], []).append(r)
-    for inst, inst_records in sorted(by_inst.items()):
-        inst_fig_dir = fig_dir / inst
-        mo_path = results_root / f"{inst}_mo_indicators.json"
-        plot_comparative_pareto(
-            inst, inst_records, str(inst_fig_dir),
-            x_mode=args.pareto_x,
-            mo_json_path=str(mo_path) if mo_path.is_file() else "",
-            formats=args.formats,
-        )
-        plot_training_convergence(inst, inst_records, str(inst_fig_dir), window=args.window, formats=args.formats)
+    instances = sorted(by_inst.items())
+    with ProgressMonitor("REPORT", f"Plotting {len(instances)} experiment instances") as monitor:
+        for index, (inst, inst_records) in enumerate(instances, start=1):
+            inst_fig_dir = fig_dir / inst
+            mo_path = results_root / f"{inst}_mo_indicators.json"
+            plot_comparative_pareto(
+                inst, inst_records, str(inst_fig_dir),
+                x_mode=args.pareto_x,
+                mo_json_path=str(mo_path) if mo_path.is_file() else "",
+                formats=args.formats,
+            )
+            plot_training_convergence(inst, inst_records, str(inst_fig_dir), window=args.window, formats=args.formats)
+            monitor.report(
+                f"Instance: {inst}",
+                current=index,
+                total=len(instances),
+                unit="instances",
+            )
 
-    print(f"Report generated -> {out_dir.resolve()} ({len(records)} runs analyzed)")
+    log_event("REPORT", f"COMPLETE | {len(records)} runs analyzed | Results: {out_dir.resolve()}")
 
 
 if __name__ == "__main__":

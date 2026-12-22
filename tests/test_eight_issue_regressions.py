@@ -366,6 +366,7 @@ class TestTemporalPathLoadAndRelease(unittest.TestCase):
         vgae = MNVGAE(cfg)
         hl = HLAgent(cfg, torch.device("cpu"))
         ll = LLAgent(cfg, torch.device("cpu"))
+        progress_events = []
         stats = run_episode(
             env,
             vgae,
@@ -377,9 +378,13 @@ class TestTemporalPathLoadAndRelease(unittest.TestCase):
             torch.device("cpu"),
             train=False,
             cost_reference_bounds=(0.0, 1.0),
+            progress_callback=progress_events.append,
         )
 
         self.assertEqual(stats["accepted"], 1)
+        self.assertTrue(progress_events)
+        self.assertEqual(progress_events[-1]["accepted"], 1)
+        self.assertEqual(progress_events[-1]["rejected"], 0)
         self.assertEqual(env.t, 5.0)
         self.assertEqual(env._op_heap, [])
         self.assertEqual(env.active_embeddings, [])

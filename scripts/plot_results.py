@@ -10,6 +10,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from utils.logger import ProgressMonitor, log_event
 from typing import Any, Dict, List, Optional
 
 import matplotlib
@@ -150,7 +151,7 @@ def plot_training(rows: List[dict], out_dir: str, window: int = 20):
         fig.savefig(out / "overview.png", dpi=150)
         plt.close(fig)
 
-    print(f"Training plots saved to: {out.resolve()}  ({len(plotted)} series)")
+    log_event("PLOT", f"Training plots saved: {out.resolve()} | Series: {len(plotted)}")
 
 
 def plot_screening(
@@ -163,7 +164,7 @@ def plot_screening(
 
     data = load_json(screen_json)
     if not data:
-        print(f"[screen] empty: {screen_json}")
+        log_event("PLOT", f"Empty screening input: {screen_json}")
         return
 
     by_path: Dict[str, dict] = {}
@@ -292,9 +293,9 @@ def plot_screening(
     fig.savefig(out / "screen_scatter.png", dpi=150)
     plt.close(fig)
 
-    print(
-        f"Screening plots saved to: {out.resolve()}  "
-        f"(n={len(ranked)}, selected={selected_name})"
+    log_event(
+        "PLOT",
+        f"Screening plots saved: {out.resolve()} | n={len(ranked)} | selected={selected_name}",
     )
 
 
@@ -304,7 +305,7 @@ def plot_pareto_front(pareto_json: str, out_dir: str, hv_json: str = ""):
 
     scan = load_json(pareto_json)
     if not scan:
-        print(f"[pareto] empty: {pareto_json}")
+        log_event("PLOT", f"Empty Pareto input: {pareto_json}")
         return
 
     acc = np.array([float(r["acc_ratio"]) for r in scan])
@@ -393,7 +394,7 @@ def plot_pareto_front(pareto_json: str, out_dir: str, hv_json: str = ""):
     out_path = out / "pareto_front.png"
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
-    print(f"Pareto front plot saved to: {out_path.resolve()}")
+    log_event("PLOT", f"Pareto front plot saved: {out_path.resolve()}")
 
 
 def plot_metrics_card(hv_json: str = "", summary_json: str = "", out_dir: str = "plots"):
@@ -469,55 +470,63 @@ def plot_metrics_card(hv_json: str = "", summary_json: str = "", out_dir: str = 
     fig.tight_layout()
     fig.savefig(out / "metrics_card.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
-    print(f"Metrics card saved to: {(out / 'metrics_card.png').resolve()}")
+    log_event("PLOT", f"Metrics card saved: {(out / 'metrics_card.png').resolve()}")
 
 
 def plot_results_tree(results_root: str, out_root: str, logs_root: str = ""):
     root = Path(results_root)
     out_root_p = Path(out_root)
     if not root.is_dir():
-        print(f"[batch] results root not found: {root}")
+        log_event("WARNING", f"Plot results root not found: {root}")
         return
 
     subdirs = sorted([p for p in root.iterdir() if p.is_dir()])
     if not subdirs:
-        print(f"[batch] no experiment folders under {root}")
+        log_event("WARNING", f"No experiment folders under {root}")
         return
 
-    for exp_dir in subdirs:
-        name = exp_dir.name
-        out_dir = out_root_p / name
-        print(f"\n=== {name} ===", flush=True)
+    with ProgressMonitor("PLOT", f"Plotting {len(subdirs)} experiment folders from {root}") as monitor:
+        for index, exp_dir in enumerate(subdirs, start=1):
+            name = exp_dir.name
+            out_dir = out_root_p / name
+            log_event("PLOT", f"Experiment {index}/{len(subdirs)} START | {name}")
 
-        screen = exp_dir / "screen_ar_cost.json"
-        pareto = exp_dir / "pareto_front.json"
-        hv = exp_dir / "hv_result.json"
-        summary = exp_dir / "summary.json"
+            screen = exp_dir / "screen_ar_cost.json"
+            pareto = exp_dir / "pareto_front.json"
+            hv = exp_dir / "hv_result.json"
+            summary = exp_dir / "summary.json"
 
-        if screen.is_file():
-            plot_screening(
-                str(screen),
-                str(out_dir),
-                summary_json=str(summary) if summary.is_file() else "",
-            )
-        if pareto.is_file():
-            plot_pareto_front(
-                str(pareto),
-                str(out_dir),
-                hv_json=str(hv) if hv.is_file() else "",
-            )
-        if hv.is_file() or summary.is_file():
-            plot_metrics_card(
-                hv_json=str(hv) if hv.is_file() else "",
-                summary_json=str(summary) if summary.is_file() else "",
-                out_dir=str(out_dir),
-            )
+            if screen.is_file():
+                plot_screening(
+                    str(screen),
+                    str(out_dir),
+                    summary_json=str(summary) if summary.is_file() else "",
+                )
+            if pareto.is_file():
+                plot_pareto_front(
+                    str(pareto),
+                    str(out_dir),
+                    hv_json=str(hv) if hv.is_file() else "",
+                )
+            if hv.is_file() or summary.is_file():
+                plot_metrics_card(
+                    hv_json=str(hv) if hv.is_file() else "",
+                    summary_json=str(summary) if summary.is_file() else "",
+                    out_dir=str(out_dir),
+                )
 
-        if logs_root:
-            csv_path = Path(logs_root) / f"{name}.csv"
-            if csv_path.is_file():
-                rows = load_csv(str(csv_path))
-                plot_training(rows, str(out_dir))
+            if logs_root:
+                csv_path = Path(logs_root) / f"{name}.csv"
+                if csv_path.is_file():
+                    rows = load_csv(str(csv_path))
+                    plot_training(rows, str(out_dir))
+            log_event("PLOT", f"Experiment {index}/{len(subdirs)} COMPLETE | {name}")
+            monitor.report(
+                f"Experiment: {name}",
+                current=index,
+                total=len(subdirs),
+                unit="experiments",
+            )
 
 
 METHOD_COLORS = {
@@ -738,6 +747,7 @@ if __name__ == "__main__":
     parser.add_argument("--window", type=int, default=20)
     args = parser.parse_args()
 
+    log_event("PLOT", "START | Generating result plots")
     Path(args.out).mkdir(parents=True, exist_ok=True)
 
     if args.results_root:
@@ -747,7 +757,7 @@ if __name__ == "__main__":
             rows = load_csv(args.csv)
             plot_training(rows, args.out, args.window)
         elif args.csv:
-            print(f"[warn] CSV not found: {args.csv}")
+            log_event("WARNING", f"CSV not found: {args.csv}")
 
         if args.screen_json and os.path.exists(args.screen_json):
             plot_screening(
@@ -756,12 +766,12 @@ if __name__ == "__main__":
                 summary_json=args.summary_json,
             )
         elif args.screen_json:
-            print(f"[warn] screen JSON not found: {args.screen_json}")
+            log_event("WARNING", f"Screen JSON not found: {args.screen_json}")
 
         if args.pareto_json and os.path.exists(args.pareto_json):
             plot_pareto_front(args.pareto_json, args.out, hv_json=args.hv_json)
         elif args.pareto_json:
-            print(f"[warn] pareto JSON not found: {args.pareto_json}")
+            log_event("WARNING", f"Pareto JSON not found: {args.pareto_json}")
 
         if (args.hv_json and os.path.exists(args.hv_json)) or (
             args.summary_json and os.path.exists(args.summary_json)
@@ -771,3 +781,4 @@ if __name__ == "__main__":
                 summary_json=args.summary_json,
                 out_dir=args.out,
             )
+    log_event("PLOT", f"COMPLETE | Output: {Path(args.out).resolve()}")

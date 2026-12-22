@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
+from utils.logger import log_event
 
 _T_CRIT_95 = {
     2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706, 6: 2.4469, 7: 2.3646, 8: 2.3060,
@@ -202,7 +203,7 @@ def _safe_read_json(path: Path, default: Any):
     try:
         return json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as e:
-        print(f"[WARN] Unreadable JSON {path}: {e}")
+        log_event("WARNING", f"Unreadable JSON {path}: {e}")
         return default
 
 

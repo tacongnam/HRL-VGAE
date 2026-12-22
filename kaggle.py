@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
+from utils.logger import ProgressMonitor, format_elapsed, log_event
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -109,19 +110,29 @@ def _list_episode_files(d: Path) -> List[Path]:
 
 
 def run_cmd(cmd: Sequence[str]) -> int:
-    proc = subprocess.run(
-        list(cmd),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err_tail = (proc.stderr or "").strip().splitlines()[-5:]
-        print(f"[ERROR] exit={proc.returncode}: {' '.join(cmd)}", flush=True)
-        if err_tail:
-            print("\n".join(err_tail), flush=True)
-    return proc.returncode
+    command = " ".join(str(part) for part in cmd)
+    with ProgressMonitor("SUBPROCESS", f"Running command: {command}") as monitor:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        if proc.stdout is None:
+            raise RuntimeError(f"Failed to capture subprocess output: {command}")
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            monitor_detail = line.strip()
+            if monitor_detail:
+                # Child output is live progress, but its counters remain owned by the child.
+                monitor.set_stage("SUBPROCESS", f"Command: {cmd[0]} | {monitor_detail[:240]}")
+        return_code = proc.wait()
+        if return_code != 0:
+            monitor.finish(RuntimeError(f"Subprocess exited with code {return_code}"))
+    if return_code != 0:
+        log_event("ERROR", f"Subprocess exit={return_code}: {command}")
+    return return_code
 
 
 def ensure_shared_test_episodes(
@@ -138,10 +149,13 @@ def ensure_shared_test_episodes(
 
     tc = testcase_path(testcase_dir, topology, allocation, difficulty)
     if not tc.is_file():
-        print(f"[ERROR] testcase missing: {tc}", flush=True)
+        log_event("ERROR", f"Testcase missing: {tc}")
         return existing
 
-    print(f"  -> Generating test episodes for {topology}_{allocation}_{difficulty}...", flush=True)
+    log_event(
+        "SCENARIO_LOADING",
+        f"Generating test episodes for {topology}_{allocation}_{difficulty}",
+    )
     if len(existing) == 0:
         ensure_dir(out_dir)
         cmd = [
@@ -210,29 +224,29 @@ def _load_pareto_indicators():
 
 
 def _print_experiment_summary(name: str, metrics: Dict[str, Any], elapsed: Optional[float] = None):
-    dur_str = f" ({elapsed:.1f}s)" if elapsed is not None else ""
+    dur_str = f" | Duration: {format_elapsed(elapsed)}" if elapsed is not None else ""
     orig_ref = metrics.get("orig_reference_point") or {}
     test_ref = metrics.get("reference_point") or {}
-    print(f"[SUMMARY] {name}{dur_str}", flush=True)
-    print(
-        f"  original : AR={_fmt(metrics.get('orig_ar'))} | "
+    log_event("SUMMARY", f"{name}{dur_str}")
+    log_event(
+        "SUMMARY",
+        f"Original | AR={_fmt(metrics.get('orig_ar'))} | "
         f"Cost={_fmt(metrics.get('orig_deploy_cost'), 2)} | "
         f"HV={_fmt(metrics.get('orig_hypervolume'))} | "
         f"HV_norm={_fmt(metrics.get('orig_hv_normalized'))} | "
         f"R2={_fmt(metrics.get('orig_r2'))} | "
         f"IGD+={_fmt(metrics.get('orig_igd_plus'))} | "
         f"ref={orig_ref.get('raw')}",
-        flush=True,
     )
-    print(
-        f"  test     : AR={_fmt(metrics.get('mean_ar'))} | "
+    log_event(
+        "SUMMARY",
+        f"Test | AR={_fmt(metrics.get('mean_ar'))} | "
         f"Cost={_fmt(metrics.get('mean_deploy_cost'), 2)} | "
         f"HV={_fmt(metrics.get('hypervolume'))} | "
         f"HV_norm={_fmt(metrics.get('hv_normalized'))} | "
         f"R2={_fmt(metrics.get('r2'))} | "
         f"IGD+={_fmt(metrics.get('igd_plus'))} | "
         f"ref={test_ref.get('raw')}",
-        flush=True,
     )
 
 
@@ -291,10 +305,20 @@ def _compute_cross_mo_for_scans(
     ideal = np.array([0.0, 0.0])
 
     all_sets: Dict[str, np.ndarray] = {}
-    for exp_id, scan in scans.items():
-        ps = build_pareto_set_from_scan(scan)
-        if ps.shape[0] > 0:
-            all_sets[exp_id] = ps
+    with ProgressMonitor(
+        "PARETO",
+        f"Extracting fronts for {len(scans)} experiment scans",
+    ) as monitor:
+        for index, (exp_id, scan) in enumerate(scans.items(), start=1):
+            ps = build_pareto_set_from_scan(scan)
+            if ps.shape[0] > 0:
+                all_sets[exp_id] = ps
+            monitor.report(
+                f"Experiment: {exp_id}",
+                current=index,
+                total=len(scans),
+                unit="scans",
+            )
     if not all_sets:
         return {}, None
 
@@ -315,23 +339,33 @@ def _compute_cross_mo_for_scans(
     }
 
     per_exp: Dict[str, Dict[str, Any]] = {}
-    for exp_name, ps in all_sets.items():
-        pts_max = np.column_stack([ps[:, 0], -ps[:, 1]])
-        hv_raw = float(compute_hypervolume(non_dominated_2d_fast(pts_max), raw_ref))
-        ps_norm = normalize_pareto_objectives(ps, cost_min, cost_max)
-        hv_norm = compute_hv_normalized(ps_norm, hv_ref)
-        r2 = compute_r2(ps_norm, ideal, n_weights)
-        igd = compute_igd_plus(ps_norm, ref_front_norm) if ref_front_norm.shape[0] > 0 else None
+    with ProgressMonitor(
+        "PARETO",
+        f"Computing cross-method metrics for {len(all_sets)} fronts",
+    ) as monitor:
+        for index, (exp_name, ps) in enumerate(all_sets.items(), start=1):
+            pts_max = np.column_stack([ps[:, 0], -ps[:, 1]])
+            hv_raw = float(compute_hypervolume(non_dominated_2d_fast(pts_max), raw_ref))
+            ps_norm = normalize_pareto_objectives(ps, cost_min, cost_max)
+            hv_norm = compute_hv_normalized(ps_norm, hv_ref)
+            r2 = compute_r2(ps_norm, ideal, n_weights)
+            igd = compute_igd_plus(ps_norm, ref_front_norm) if ref_front_norm.shape[0] > 0 else None
 
-        per_exp[exp_name] = {
-            "hypervolume": _safe_float(hv_raw),
-            "hv_normalized": _safe_float(hv_norm),
-            "r2": _safe_float(r2),
-            "igd_plus": _safe_float(igd) if igd is not None else None,
-            "reference_point": ref_point_info,
-            "cost_reference_min": shared_reference[0],
-            "cost_reference_max": shared_reference[1],
-        }
+            per_exp[exp_name] = {
+                "hypervolume": _safe_float(hv_raw),
+                "hv_normalized": _safe_float(hv_norm),
+                "r2": _safe_float(r2),
+                "igd_plus": _safe_float(igd) if igd is not None else None,
+                "reference_point": ref_point_info,
+                "cost_reference_min": shared_reference[0],
+                "cost_reference_max": shared_reference[1],
+            }
+            monitor.report(
+                f"Experiment: {exp_name}",
+                current=index,
+                total=len(all_sets),
+                unit="fronts",
+            )
 
     return per_exp, ref_point_info
 
@@ -341,7 +375,7 @@ def compute_and_save_mo_indicators_for_experiment(
     results_root: Path,
     n_weights: int = 101,
 ):
-    print(f"\n[CROSS-MO] Computing indicators across ablations for {experiment_name}...", flush=True)
+    log_event("PARETO", f"START | Computing cross-ablation indicators for {experiment_name}")
     orig_scans: Dict[str, List[Dict[str, Any]]] = {}
     test_scans: Dict[str, List[Dict[str, Any]]] = {}
     exp_ids: List[str] = []
@@ -362,17 +396,17 @@ def compute_and_save_mo_indicators_for_experiment(
                 exp_ids.append(exp_id)
 
     if not exp_ids:
-        print(f"  -> No completed Pareto scans found for {experiment_name}.", flush=True)
+        log_event("PARETO", f"No completed Pareto scans found for {experiment_name}")
         return
 
     orig_mo, orig_ref_info = _compute_cross_mo_for_scans(orig_scans, n_weights=n_weights)
     test_mo, test_ref_info = _compute_cross_mo_for_scans(test_scans, n_weights=n_weights)
 
-    print(
-        f"[CROSS-MO SUMMARY] {experiment_name} | "
+    log_event(
+        "PARETO",
+        f"COMPLETE | Cross-ablation summary: {experiment_name} | "
         f"orig_ref={orig_ref_info['raw'] if orig_ref_info else 'N/A'} | "
         f"test_ref={test_ref_info['raw'] if test_ref_info else 'N/A'}",
-        flush=True,
     )
 
     updated_csv_rows = []
@@ -565,7 +599,7 @@ def run_experiment(
     name = experiment_id_for(topology, allocation, difficulty, ablation)
     tc = testcase_path(testcase_dir, topology, allocation, difficulty)
     if not tc.is_file():
-        print(f"[ERROR] missing testcase: {tc}", flush=True)
+        log_event("ERROR", f"Missing testcase: {tc}")
         return False
 
     ckpt = ckpt_root / f"{name}.pt"
@@ -600,29 +634,31 @@ def run_experiment(
         should_train = not ckpt.is_file()
         mode_label = "train+eval" if should_train else "reuse-ckpt"
 
-    print(f"\n[EXP {exp_idx}/{total_exps}] {name} (mode={mode_label})", flush=True)
+    log_event("EXPERIMENT", f"START | {exp_idx}/{total_exps} | {name} | Mode: {mode_label}")
 
     # Step 1: Training
     if should_train:
-        print(f"  -> [1/3] Training ({epochs} epochs)...", flush=True)
+        log_event("TRAIN", f"START | {name} | Epochs: {epochs}")
         if train_one(tc, ckpt, csv_path, epochs, ablation, device) != 0:
             ok = False
+        else:
+            log_event("TRAIN", f"COMPLETE | {name} | Checkpoint: {ckpt} | Log: {csv_path}")
     else:
-        print(f"  -> [1/3] Skip training ({mode_label})", flush=True)
+        log_event("TRAIN", f"Skipped | {name} | Mode: {mode_label}")
 
     episode_files = shared_episode_files or _list_episode_files(out_test)[:NUM_TEST_EPISODES]
     metrics: Dict[str, Any] = {}
 
     if ok:
         if not ckpt.is_file():
-            print(f"[FAIL] checkpoint not found: {ckpt}", flush=True)
+            log_event("ERROR", f"Checkpoint not found: {ckpt}")
             ok = False
         elif not episode_files:
-            print(f"[FAIL] no test episodes in: {out_test}", flush=True)
+            log_event("ERROR", f"No test episodes in: {out_test}")
             ok = False
         else:
             # Step 2: Evaluate original testcase
-            print("  -> [2/3] Evaluating original testcase...", flush=True)
+            log_event("EVAL", f"START | {name} | Original testcase")
             if evaluate_screen_single(ckpt, tc, orig_screen_tmp, ablation, device) != 0:
                 ok = False
             if ok and evaluate_pareto_single(ckpt, tc, orig_pareto_tmp, orig_hv_tmp, ablation, device) != 0:
@@ -630,7 +666,10 @@ def run_experiment(
 
             # Step 3: Evaluate shared test episodes & Pareto front
             if ok:
-                print(f"  -> [3/3] Evaluating {len(episode_files)} test episodes & Pareto front...", flush=True)
+                log_event(
+                    "EVAL",
+                    f"START | {name} | Test episodes: {len(episode_files)} | Pareto scan",
+                )
                 if evaluate_screen_filelist(ckpt, episode_files, screen_tmp, ablation, device) != 0:
                     ok = False
                 if ok and evaluate_pareto_single(ckpt, episode_files[0], pareto_tmp, hv_tmp, ablation, device) != 0:
@@ -658,11 +697,14 @@ def run_experiment(
     if not ok:
         _remove_files(orig_screen_tmp, orig_pareto_tmp, orig_hv_tmp, screen_tmp, pareto_tmp, hv_tmp)
         _atomic_write_json(summary_out, {"experiment": name, "ablation": ablation, "status": "failed"})
-        print(f"[FAILED] {name} ({elapsed:.1f}s)", flush=True)
+        log_event("EXPERIMENT", f"FAILED | {name} | Duration: {format_elapsed(elapsed)}")
     elif print_summary:
         _print_experiment_summary(name, metrics, elapsed)
     else:
-        print(f"[DONE] {name} ({elapsed:.1f}s) - waiting for cross-MO summary", flush=True)
+        log_event(
+            "EXPERIMENT",
+            f"COMPLETE | {name} | Duration: {format_elapsed(elapsed)} | Waiting for cross-MO summary",
+        )
     return ok
 
 
@@ -848,6 +890,8 @@ def main():
 
     args = parser.parse_args()
 
+    experiment_started = time.perf_counter()
+    log_event("EXPERIMENT", "START | Kaggle multi-scenario training/evaluation")
     topologies = tuple(args.topology) if args.topology else TOPOLOGIES
     allocations = tuple(args.distribution) if args.distribution else ALLOCATIONS
     difficulties = tuple(args.difficulty) if args.difficulty else DIFFICULTIES
@@ -864,15 +908,27 @@ def main():
     experiments = [(t, a, d) for t in topologies for a in allocations for d in difficulties]
     total_exps = len(experiments)
 
-    print(f"[PREP] Preparing shared test episodes for {total_exps} instance(s)...", flush=True)
+    log_event("SCENARIO_LOADING", f"START | Preparing test episodes for {total_exps} instances")
     shared_episodes: Dict[Tuple[str, str, str], List[Path]] = {}
-    for topology, allocation, difficulty in experiments:
-        key = (topology, allocation, difficulty)
-        shared_episodes[key] = ensure_shared_test_episodes(
-            topology, allocation, difficulty, testcase_dir, test_root
-        )
+    with ProgressMonitor(
+        "SCENARIO_LOADING",
+        f"Preparing shared test episodes for {total_exps} scenarios",
+    ) as monitor:
+        for scenario_index, (topology, allocation, difficulty) in enumerate(experiments, start=1):
+            key = (topology, allocation, difficulty)
+            shared_episodes[key] = ensure_shared_test_episodes(
+                topology, allocation, difficulty, testcase_dir, test_root
+            )
+            monitor.report(
+                f"Scenario: {topology}_{allocation}_{difficulty} | "
+                f"Episodes: {len(shared_episodes[key])}",
+                current=scenario_index,
+                total=total_exps,
+                unit="scenarios",
+            )
 
     succeeded, failed = [], []
+    completed_experiments = 0
     for idx, (topology, allocation, difficulty) in enumerate(experiments, start=1):
         for abl in args.ablation:
             exp_id = experiment_id_for(topology, allocation, difficulty, abl)
@@ -894,6 +950,12 @@ def main():
                 shared_episode_files=shared_episodes.get((topology, allocation, difficulty), []),
             )
             (succeeded if ok else failed).append(exp_id)
+            completed_experiments += 1
+            log_event(
+                "EXPERIMENT",
+                f"Progress: {completed_experiments}/{total_exps * len(args.ablation)} | "
+                f"Completed: {exp_id} | Status: {'success' if ok else 'failed'}",
+            )
 
     if args.compute_cross_mo:
         for topology, allocation, difficulty in experiments:
@@ -909,12 +971,16 @@ def main():
             "--epochs", str(args.epochs),
             "--out-dir", str(results_root / "training_effectiveness"),
         ]
-        print(f"[EFF] Running training effectiveness experiments ({args.effectiveness_exp})...", flush=True)
+        log_event("EXPERIMENT", f"START | Training-effectiveness study: {args.effectiveness_exp}")
         run_cmd(eff_cmd)
 
-    print(f"\n[FINISHED] OK={len(succeeded)} FAIL={len(failed)}", flush=True)
+    log_event(
+        "EXPERIMENT",
+        f"COMPLETE | OK={len(succeeded)} | FAIL={len(failed)} | "
+        f"Duration: {format_elapsed(time.perf_counter() - experiment_started)}",
+    )
     if failed:
-        print("Failed:", ", ".join(failed), flush=True)
+        log_event("WARNING", f"Failed experiments: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

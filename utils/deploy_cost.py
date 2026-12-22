@@ -3,6 +3,7 @@ import networkx as nx
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 from config import Config
+from utils.logger import ProgressMonitor
 
 
 def node_deploy_cost(
@@ -102,25 +103,36 @@ def cost_reference_bounds_for_paths(paths: Iterable[str], cfg: Config) -> Dict[s
 
     group_max: Dict[tuple, float] = {}
     requested_group: Dict[str, tuple] = {}
-    for path in sorted(candidates):
-        graph, requests, _, topology_id = parse_episode(str(path))
-        env = NFVEnvironment(cfg)
-        env.reset(graph, requests, topology_id=topology_id)
-        _, reference_max = scenario_cost_reference_bounds(env, requests)
+    candidate_paths = sorted(candidates)
+    with ProgressMonitor(
+        "SCENARIO_LOADING",
+        f"Computing cost reference bounds for {len(candidate_paths)} episode files",
+    ) as monitor:
+        for index, path in enumerate(candidate_paths, start=1):
+            graph, requests, _, topology_id = parse_episode(str(path))
+            env = NFVEnvironment(cfg)
+            env.reset(graph, requests, topology_id=topology_id)
+            _, reference_max = scenario_cost_reference_bounds(env, requests)
 
-        parts = {part.lower() for part in path.parts}
-        if "test" in parts:
-            group = ("evaluation", str(path.parent))
-        else:
-            group = (
-                "training",
-                str(path.parent),
-                str(cfg.experiment_scenario.scenario_key),
-                str(topology_id),
+            parts = {part.lower() for part in path.parts}
+            if "test" in parts:
+                group = ("evaluation", str(path.parent))
+            else:
+                group = (
+                    "training",
+                    str(path.parent),
+                    str(cfg.experiment_scenario.scenario_key),
+                    str(topology_id),
+                )
+            group_max[group] = max(group_max.get(group, 0.0), reference_max)
+            if path in requested:
+                requested_group[str(path)] = group
+            monitor.report(
+                f"File: {path.name}",
+                current=index,
+                total=len(candidate_paths),
+                unit="files",
             )
-        group_max[group] = max(group_max.get(group, 0.0), reference_max)
-        if path in requested:
-            requested_group[str(path)] = group
 
     return {
         path: (0.0, group_max[group])

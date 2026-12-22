@@ -8,6 +8,7 @@ import time
 import uuid
 import warnings
 from pathlib import Path
+from typing import Callable
 
 _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
@@ -42,6 +43,9 @@ from utils import (
     normalize_cost,
     scenario_cost_reference_bounds,
     cost_reference_bounds_for_paths,
+    ProgressMonitor,
+    log_event,
+    format_elapsed,
 )
 from utils.experiment_metadata import (
     build_checkpoint_metadata,
@@ -381,7 +385,10 @@ def _validate_ckpt_arch(
                 f"Checkpoint ablation_mode={ckpt_abl} "
                 f"does not match current={cfg.train.ablation_mode}"
             )
-        print(f"[WARN] checkpoint ablation_mode={ckpt_abl} differs from current={cfg.train.ablation_mode}")
+        log_event(
+            "WARNING",
+            f"Checkpoint ablation_mode={ckpt_abl} differs from current={cfg.train.ablation_mode}",
+        )
 
 
 def _validate_disjoint_episode_paths(
@@ -392,14 +399,20 @@ def _validate_disjoint_episode_paths(
     return validate_disjoint_splits(train_paths, val_paths, test_paths or [])
 
 
+def _scenario_label(path: str) -> str:
+    parts = Path(path).parts
+    return "-".join(parts[-4:-1]) if len(parts) >= 4 else Path(path).stem
+
+
 def load_pretrained_vgae(vgae: MNVGAE, checkpoint_path: str, device: torch.device, cfg: Config = None) -> optim.Optimizer | None:
-    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    if cfg is not None:
-        _validate_ckpt_arch(ckpt, cfg, check_rl=False)
-    state = ckpt.get("vgae", ckpt)
-    if cfg is not None and not cfg.vgae.temporal:
-        state = {k: v for k, v in state.items() if not k.startswith("temporal_cell.")}
-    vgae.load_state_dict(state)
+    with ProgressMonitor("PRETRAIN", f"Loading pretrained VGAE: {checkpoint_path}"):
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        if cfg is not None:
+            _validate_ckpt_arch(ckpt, cfg, check_rl=False)
+        state = ckpt.get("vgae", ckpt)
+        if cfg is not None and not cfg.vgae.temporal:
+            state = {k: v for k, v in state.items() if not k.startswith("temporal_cell.")}
+        vgae.load_state_dict(state)
     _STATIC_PREFIXES = ("gcn0.", "skip.", "gcn_mu.", "gcn_logvar.")
     temporal_params = []
     for name, param in vgae.named_parameters():
@@ -407,7 +420,11 @@ def load_pretrained_vgae(vgae: MNVGAE, checkpoint_path: str, device: torch.devic
             param.requires_grad_(False)
         elif name.startswith("temporal_cell"):
             temporal_params.append(param)
-    print(f"[pretrain] Loaded VGAE from {checkpoint_path} | Trainable temporal params: {len(temporal_params)}")
+    log_event(
+        "PRETRAIN",
+        f"Loaded VGAE from {checkpoint_path} | "
+        f"Trainable temporal params: {len(temporal_params)}",
+    )
     return optim.Adam(temporal_params, lr=1e-3) if temporal_params else None
 
 
@@ -430,6 +447,7 @@ def run_episode(
     adaptation_window_size: int = 50,
     preference_updates_enabled: bool = True,
     cost_reference_bounds: tuple[float, float] | None = None,
+    progress_callback: Callable[[dict], None] | None = None,
 ) -> dict:
     ep_hl_r, ep_ll_r, ep_r_acc, ep_r_cost = 0.0, 0.0, 0.0, 0.0
     vgae_loss_acc, hl_loss_acc, ll_loss_acc = 0.0, 0.0, 0.0
@@ -876,6 +894,30 @@ def run_episode(
                 win_accepted, win_attempted, win_cost = 0, 0, 0.0
 
         sfc_step_count += 1
+        if progress_callback is not None:
+            total_requests = (
+                len(env._all_requests) if getattr(env, "_dataset_mode", False) else None
+            )
+            progress_callback(
+                {
+                    "steps": sfc_step_count,
+                    "requests_processed": (
+                        min(env.total_attempted, total_requests)
+                        if total_requests is not None
+                        else env.total_attempted
+                    ),
+                    "total_requests": total_requests,
+                    "accepted": env.accepted,
+                    "rejected": env.rejected,
+                    "acceptance_ratio": env.acceptance_ratio(),
+                    "total_deploy_cost": env.total_deploy_cost,
+                    "vgae_updates": vgae_updates,
+                    "hl_updates": hl_updates,
+                    "ll_updates": ll_updates,
+                    "hl_buffer_size": len(hl_agent.buffer),
+                    "ll_buffer_size": len(ll_agent.buffer),
+                }
+            )
         if not env.queue:
             done = env.step_time()
             if not done:
@@ -883,6 +925,30 @@ def run_episode(
                 z_nodes_cpu = z_nodes.cpu() if train else None
 
     env.drain_pending_operations()
+    if progress_callback is not None:
+        total_requests = (
+            len(env._all_requests) if getattr(env, "_dataset_mode", False) else None
+        )
+        progress_callback(
+            {
+                "steps": sfc_step_count,
+                "requests_processed": (
+                    min(env.total_attempted, total_requests)
+                    if total_requests is not None
+                    else env.total_attempted
+                ),
+                "total_requests": total_requests,
+                "accepted": env.accepted,
+                "rejected": env.rejected,
+                "acceptance_ratio": env.acceptance_ratio(),
+                "total_deploy_cost": env.total_deploy_cost,
+                "vgae_updates": vgae_updates,
+                "hl_updates": hl_updates,
+                "ll_updates": ll_updates,
+                "hl_buffer_size": len(hl_agent.buffer),
+                "ll_buffer_size": len(ll_agent.buffer),
+            }
+        )
 
     if (not train) and online_adaptation and (fixed_weight is None) and win_attempted > 0:
         win_ar = win_accepted / win_attempted
@@ -1034,6 +1100,7 @@ def run_episode(
 
 
 def main():
+    experiment_started = time.perf_counter()
     parser = argparse.ArgumentParser()
     parser.add_argument("--train-dir", type=str, default="")
     parser.add_argument("--train-file", type=str, default="")
@@ -1046,6 +1113,8 @@ def main():
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--passes-per-file", type=int, default=1)
     parser.add_argument("--warmup-epochs", type=int, default=2)
+    parser.add_argument("--log-interval-steps", type=int, default=25)
+    parser.add_argument("--log-interval-seconds", type=float, default=30.0)
     parser.add_argument("--resume-train", action="store_true")
     parser.add_argument("--save-replay-buffer", action="store_true")
     parser.add_argument("--verbose", action="store_true")
@@ -1082,6 +1151,7 @@ def main():
     parser.add_argument("--difficulty", "--workload", dest="difficulty", type=str, default=None)
     args = parser.parse_args()
 
+    log_event("EXPERIMENT", "START | Initializing training experiment")
     experiment_config = load_experiment_config()
     topology, distribution, difficulty = resolve_scenario(
         experiment_config,
@@ -1123,10 +1193,22 @@ def main():
     device = _auto_device()
     env_meta = _runtime_env_meta(device, DEFAULT_SEED)
 
-    train_paths = [args.train_file] if args.train_file else discover_episodes(args.train_dir)
+    with ProgressMonitor("SCENARIO_LOADING", "Resolving training episode paths"):
+        train_paths = [args.train_file] if args.train_file else discover_episodes(args.train_dir)
     if not train_paths:
         raise FileNotFoundError("No training files found.")
-    val_paths = [args.val_file] if args.val_file else (discover_episodes(args.val_dir) if args.val_dir else [])
+    with ProgressMonitor("SCENARIO_LOADING", "Resolving validation episode paths"):
+        val_paths = [args.val_file] if args.val_file else (discover_episodes(args.val_dir) if args.val_dir else [])
+    log_event(
+        "EXPERIMENT",
+        f"Configuration resolved | Scenario: {topology}-{distribution}-{difficulty} | "
+        f"Training files: {len(train_paths)} | Validation files: {len(val_paths)} | "
+        f"Device: {device} | Seed: {DEFAULT_SEED}",
+    )
+    log_event(
+        "SCENARIO_LOADING",
+        f"Resolved training and validation paths for {topology}-{distribution}-{difficulty}",
+    )
     test_root = Path(experiment_config["paths"]["test_episode_dir"])
     if not test_root.is_absolute():
         test_root = Path(__file__).resolve().parent.parent / test_root
@@ -1135,12 +1217,16 @@ def main():
         test_root / topology.lower() / distribution.lower() / difficulty.lower()
     )
     test_paths = sorted(str(path) for path in test_scenario_dir.glob("episode_*.json"))
-    split_manifests = _validate_disjoint_episode_paths(
-        train_paths, val_paths, test_paths
-    )
-    checkpoint_metadata = build_checkpoint_metadata(
-        cfg, split_manifests, str(test_root)
-    )
+    with ProgressMonitor(
+        "SCENARIO_LOADING",
+        f"Validating train/validation/test splits ({len(train_paths)}/{len(val_paths)}/{len(test_paths)} files)",
+    ):
+        split_manifests = _validate_disjoint_episode_paths(
+            train_paths, val_paths, test_paths
+        )
+        checkpoint_metadata = build_checkpoint_metadata(
+            cfg, split_manifests, str(test_root)
+        )
     best_ckpt_path = ""
     if val_paths:
         root, ext = os.path.splitext(args.checkpoint)
@@ -1153,10 +1239,11 @@ def main():
         validate_targets=is_target_mode,
     )
     scalarizer = ParetoScalarizer(cfg, controller=controller)
-    env = NFVEnvironment(cfg)
-    vgae = MNVGAE(cfg).to(device)
-    hl_agent = HLAgent(cfg, device, scalarizer=scalarizer)
-    ll_agent = LLAgent(cfg, device, scalarizer=scalarizer)
+    with ProgressMonitor("ENV_INIT", f"Initializing environment and policies on {device}"):
+        env = NFVEnvironment(cfg)
+        vgae = MNVGAE(cfg).to(device)
+        hl_agent = HLAgent(cfg, device, scalarizer=scalarizer)
+        ll_agent = LLAgent(cfg, device, scalarizer=scalarizer)
     vgae_optimizer = (
         load_pretrained_vgae(vgae, args.pretrained_vgae, device, cfg)
         if args.pretrained_vgae else optim.Adam(vgae.parameters(), lr=cfg.vgae.lr)
@@ -1164,13 +1251,14 @@ def main():
 
     ll_frozen = False
     if args.ll_checkpoint:
-        _ckpt = torch.load(args.ll_checkpoint, map_location=device, weights_only=False)
-        _validate_ckpt_arch(_ckpt, cfg, check_rl=True)
-        ll_agent.q_net.load_state_dict(_ckpt["ll_q"])
-        ll_agent.target_net.load_state_dict(_ckpt["ll_q"])
+        with ProgressMonitor("CHECKPOINT", f"Loading frozen LL policy: {args.ll_checkpoint}"):
+            _ckpt = torch.load(args.ll_checkpoint, map_location=device, weights_only=False)
+            _validate_ckpt_arch(_ckpt, cfg, check_rl=True)
+            ll_agent.q_net.load_state_dict(_ckpt["ll_q"])
+            ll_agent.target_net.load_state_dict(_ckpt["ll_q"])
         ll_agent.epsilon = cfg.qnet.eps_end
         ll_frozen = True
-        print(f"[ablation] LL policy loaded from {args.ll_checkpoint}, training frozen.")
+        log_event("CHECKPOINT", f"LL policy loaded from {args.ll_checkpoint}; training frozen")
 
     tracker = MetricsTracker()
     pareto_archive = ParetoArchive(max_size=DEFAULT_ARCHIVE_SIZE)
@@ -1185,7 +1273,8 @@ def main():
     eps_decay_per_ep = (cfg.qnet.eps_end / cfg.qnet.eps_start) ** (1.0 / max(1, decay_episodes))
 
     if args.resume_train and os.path.isfile(args.checkpoint):
-        _rckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+        with ProgressMonitor("CHECKPOINT", f"Loading resume checkpoint: {args.checkpoint}"):
+            _rckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
         validate_checkpoint_compatibility(
             _rckpt.get("experiment_metadata"), cfg
         )
@@ -1250,10 +1339,27 @@ def main():
             torch.set_rng_state(rng_s["torch"].cpu())
             if torch.cuda.is_available() and rng_s.get("cuda") is not None:
                 torch.cuda.set_rng_state_all([t.cpu() for t in rng_s["cuda"]])
-        print(f"[resume] Resumed from {args.checkpoint} at epoch {start_epoch}, global_ep={global_ep}")
+        log_event(
+            "CHECKPOINT",
+            f"Resumed from {args.checkpoint} at epoch {start_epoch}, global_ep={global_ep}",
+        )
 
-    parsed_cache = {p: parse_episode(p) for p in train_paths} if len(train_paths) <= 50 else {}
-    val_cache = {p: parse_episode(p) for p in val_paths} if val_paths else {}
+    parsed_cache = {}
+    val_cache = {}
+    paths_to_parse = (train_paths if len(train_paths) <= 50 else []) + val_paths
+    with ProgressMonitor(
+        "SCENARIO_LOADING",
+        f"Parsing {len(paths_to_parse)} training and validation episodes",
+    ) as parse_monitor:
+        for index, path in enumerate(paths_to_parse, start=1):
+            cache = parsed_cache if path in train_paths else val_cache
+            cache[path] = parse_episode(path)
+            parse_monitor.report(
+                f"Loaded {Path(path).name}",
+                current=index,
+                total=len(paths_to_parse),
+                unit="files",
+            )
     train_cost_bounds = cost_reference_bounds_for_paths(train_paths, cfg)
     val_cost_bounds = cost_reference_bounds_for_paths(val_paths, cfg) if val_paths else {}
 
@@ -1309,6 +1415,28 @@ def main():
             payload["ll_buffer"] = list(ll_agent.buffer.buf)
         return payload
 
+    completed_training_episodes = 0
+    completed_scenarios = set()
+    successful_requests = 0
+    failed_requests = 0
+    evaluation_successful_requests = 0
+    evaluation_failed_requests = 0
+    total_deploy_cost = 0.0
+    training_duration = 0.0
+    evaluation_duration = 0.0
+    last_train_ar = None
+    last_train_cost = None
+    last_eval_ar = None
+    last_eval_cost = None
+    if warmup_episodes:
+        log_event(
+            "WARMUP",
+            f"START | Collecting initial experiences across {warmup_episodes} episodes",
+        )
+    log_event(
+        "TRAIN",
+        f"START | Policy optimization across {max(0, args.epochs - start_epoch + 1)} epochs",
+    )
     with TrainingLogger(log_dir=DEFAULT_LOG_DIR, csv_path=args.csv) as logger:
         try:
             for epoch in range(start_epoch, args.epochs + 1):
@@ -1317,25 +1445,64 @@ def main():
                 is_warmup = epoch <= args.warmup_epochs
 
                 for path in epoch_paths:
-                    G, reqs, _, topo_id = parsed_cache[path] if path in parsed_cache else parse_episode(path)
+                    if path in parsed_cache:
+                        G, reqs, _, topo_id = parsed_cache[path]
+                    else:
+                        log_event("SCENARIO_LOADING", f"Loading training scenario: {path}")
+                        G, reqs, _, topo_id = parse_episode(path)
                     for _ in range(args.passes_per_file):
                         global_ep += 1
                         if is_warmup:
                             hl_agent.epsilon, ll_agent.epsilon = 1.0, 1.0
 
+                        phase = "WARMUP" if is_warmup else "TRAIN"
+                        scenario_name = _scenario_label(path)
+                        log_event(
+                            "ENV_INIT",
+                            f"Scenario: {scenario_name} | Episode: {global_ep}/{total_train_episodes}",
+                        )
                         env.reset(G, reqs, topology_id=topo_id)
                         env._episode_id = global_ep
                         ep_start = time.perf_counter()
 
-                        stats = run_episode(
-                            env, vgae, hl_agent, ll_agent, vgae_optimizer, scalarizer, cfg, device,
-                            pareto_archive=pareto_archive, tracker=tracker, train=True,
-                            verbose=args.verbose and global_ep <= 2,
-                            fixed_weight=None,
-                            ll_frozen=ll_frozen,
-                            preference_updates_enabled=not is_warmup,
-                            cost_reference_bounds=train_cost_bounds[str(Path(path).resolve())],
-                        )
+                        with ProgressMonitor(
+                            phase,
+                            f"Episode {global_ep}/{total_train_episodes} | Scenario: {scenario_name}",
+                            log_interval_steps=args.log_interval_steps,
+                            log_interval_seconds=args.log_interval_seconds,
+                        ) as episode_monitor:
+                            def report_training_progress(progress):
+                                request_total = progress["total_requests"]
+                                detail = (
+                                    f"Episode {global_ep}/{total_train_episodes} | "
+                                    f"Scenario: {scenario_name} | "
+                                    f"Accepted: {progress['accepted']} | "
+                                    f"Rejected: {progress['rejected']} | "
+                                    f"AR: {progress['acceptance_ratio']:.3f} | "
+                                    f"Cost: {progress['total_deploy_cost']:.2f} | "
+                                    f"VGAE updates: {progress['vgae_updates']} | "
+                                    f"HL updates: {progress['hl_updates']} | "
+                                    f"LL updates: {progress['ll_updates']} | "
+                                    f"Replay HL/LL: {progress['hl_buffer_size']}/"
+                                    f"{progress['ll_buffer_size']}"
+                                )
+                                episode_monitor.report(
+                                    detail,
+                                    current=progress["requests_processed"],
+                                    total=request_total,
+                                    unit="requests",
+                                )
+
+                            stats = run_episode(
+                                env, vgae, hl_agent, ll_agent, vgae_optimizer, scalarizer, cfg, device,
+                                pareto_archive=pareto_archive, tracker=tracker, train=True,
+                                verbose=args.verbose and global_ep <= 2,
+                                fixed_weight=None,
+                                ll_frozen=ll_frozen,
+                                preference_updates_enabled=not is_warmup,
+                                cost_reference_bounds=train_cost_bounds[str(Path(path).resolve())],
+                                progress_callback=report_training_progress,
+                            )
 
                         if not is_warmup:
                             hl_agent.epsilon = max(cfg.qnet.eps_end, hl_agent.epsilon * eps_decay_per_ep)
@@ -1346,25 +1513,32 @@ def main():
                         m = tracker.flush_episode(global_ep, env, stats)
                         logger.log(m)
 
-                        phase = "WARMUP" if is_warmup else "TRAIN"
-                        avg_c = (m.total_deploy_cost / m.accepted) if m.accepted > 0 else 0.0
-                        print(
-                            f"[{phase}] Ep {global_ep:5d} | Epoch {epoch}/{args.epochs} | "
-                            f"AccRatio={m.acceptance_ratio:.3f} | acc={m.accepted} rej={m.rejected} | "
-                            f"HL_R={m.hl_reward:.2f} LL_R={m.ll_reward:.2f} | "
-                            f"HL_L={m.hl_loss:.4f} LL_L={m.ll_loss:.4f} VGAE_L={m.vgae_loss:.4f} | "
-                            f"eps={m.epsilon:.3f} | DeployCost={m.total_deploy_cost:.2f} AvgCost={avg_c:.2f} | "
-                            f"w=({stats['w_accept']:.3f}->{stats['post_w_accept']:.3f}) | "
-                            f"time={time.perf_counter() - ep_start:.1f}s",
-                            flush=True,
+                        episode_duration = time.perf_counter() - ep_start
+                        training_duration += episode_duration
+                        completed_training_episodes += 1
+                        completed_scenarios.add(scenario_name)
+                        successful_requests += m.accepted
+                        failed_requests += m.rejected
+                        total_deploy_cost += m.total_deploy_cost
+                        last_train_ar = m.acceptance_ratio
+                        last_train_cost = m.total_deploy_cost
+                        log_event(
+                            phase,
+                            f"Episode {global_ep}/{total_train_episodes} | Scenario: {scenario_name} | "
+                            f"Accepted: {m.accepted} | Rejected: {m.rejected} | "
+                            f"AR: {m.acceptance_ratio:.3f} | Cost: {m.total_deploy_cost:.2f} | "
+                            f"HV: N/A (not computed per episode) | Elapsed: {format_elapsed(episode_duration)} | "
+                            f"HL updates: {stats['hl_updates']} | LL updates: {stats['ll_updates']} | "
+                            f"VGAE loss: {m.vgae_loss:.4f}",
                         )
                         pref = stats["preference_update"]
                         pref_cost = pref["cost_per_accepted"]
                         pref_cost_text = "N/A" if pref_cost is None else f"{pref_cost:.3f}"
                         norm_cost = pref.get("normalized_cost")
                         norm_cost_text = "N/A" if norm_cost is None else f"{norm_cost:.4f}"
-                        print(
-                            f"[PREFERENCE] Ep {global_ep} | "
+                        log_event(
+                            "PREFERENCE",
+                            f"Episode {global_ep} | "
                             f"status={pref['status']} | reason={pref['reason']} | "
                             f"called={pref['called']} | AR={pref['ar']:.3f} | "
                             f"cost_per_accepted={pref_cost_text} | normalized_cost={norm_cost_text} "
@@ -1378,7 +1552,6 @@ def main():
                             f"({pref['w_after'][0]:.4f},{pref['w_after'][1]:.4f}) | "
                             f"delta_w_acc={pref['delta_w_acc']:+.5f} | "
                             f"next_decision={pref['propagated_to_next_policy_decision']}",
-                            flush=True,
                         )
 
                 if val_paths and (not is_warmup or epoch == args.epochs):
@@ -1390,11 +1563,41 @@ def main():
                             for vp in val_paths:
                                 vG, vreqs, _, vtopo = val_cache[vp]
                                 env.reset(vG, vreqs, topology_id=vtopo)
-                                vstats = run_episode(
-                                    env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
-                                    train=False,
-                                    cost_reference_bounds=val_cost_bounds[str(Path(vp).resolve())],
-                                )
+                                val_scenario = _scenario_label(vp)
+                                eval_start = time.perf_counter()
+                                with ProgressMonitor(
+                                    "EVAL",
+                                    f"Validation scenario: {val_scenario} | Seed: {DEFAULT_SEED}",
+                                    log_interval_steps=args.log_interval_steps,
+                                    log_interval_seconds=args.log_interval_seconds,
+                                ) as eval_monitor:
+                                    def report_validation_progress(progress):
+                                        detail = (
+                                            f"Scenario: {val_scenario} | Seed: {DEFAULT_SEED} | "
+                                            f"Accepted: {progress['accepted']} | "
+                                            f"Rejected: {progress['rejected']} | "
+                                            f"AR: {progress['acceptance_ratio']:.3f} | "
+                                            f"Cost: {progress['total_deploy_cost']:.2f}"
+                                        )
+                                        eval_monitor.report(
+                                            detail,
+                                            current=progress["requests_processed"],
+                                            total=progress["total_requests"],
+                                            unit="requests",
+                                        )
+
+                                    vstats = run_episode(
+                                        env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
+                                        train=False,
+                                        cost_reference_bounds=val_cost_bounds[str(Path(vp).resolve())],
+                                        progress_callback=report_validation_progress,
+                                    )
+                                evaluation_duration += time.perf_counter() - eval_start
+                                completed_scenarios.add(val_scenario)
+                                last_eval_ar = float(vstats["acceptance_ratio"])
+                                last_eval_cost = float(vstats["total_deploy_cost"])
+                                evaluation_successful_requests += int(vstats["accepted"])
+                                evaluation_failed_requests += int(vstats["rejected"])
                                 val_ars.append(float(vstats["acceptance_ratio"]))
                                 val_costs.append(
                                     float(vstats["normalized_cost"])
@@ -1404,20 +1607,28 @@ def main():
                     finally:
                         hl_agent.epsilon, ll_agent.epsilon = prev_hl_eps, prev_ll_eps
                     v_ar, v_cost = float(np.mean(val_ars)), float(np.mean(val_costs))
-                    print(f"[VAL] Epoch {epoch} | val_AR={v_ar:.4f} | val_cost={v_cost:.2f}", flush=True)
+                    log_event("VAL", f"Epoch {epoch} | val_AR={v_ar:.4f} | val_cost={v_cost:.2f}")
                     if v_ar > best_val_ar or (abs(v_ar - best_val_ar) < 1e-12 and v_cost < best_val_cost):
                         best_val_ar, best_val_cost = v_ar, v_cost
-                        _atomic_torch_save(_build_ckpt_payload(epoch), best_ckpt_path)
-                        print(f"[VAL] Saved best checkpoint -> {best_ckpt_path}", flush=True)
-                _atomic_torch_save(_build_ckpt_payload(epoch), args.checkpoint)
+                        with ProgressMonitor("CHECKPOINT", f"Saving best checkpoint: {best_ckpt_path}"):
+                            _atomic_torch_save(_build_ckpt_payload(epoch), best_ckpt_path)
+                with ProgressMonitor(
+                    "CHECKPOINT",
+                    f"Saving checkpoint | Epoch: {epoch}/{args.epochs} | Path: {args.checkpoint}",
+                ):
+                    _atomic_torch_save(_build_ckpt_payload(epoch), args.checkpoint)
         except RuntimeError as e:
             if "out of memory" in str(e).lower() and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-                print(f"[OOM] CUDA out of memory at global_ep={global_ep}; latest checkpoint preserved at {args.checkpoint}", flush=True)
+                log_event(
+                    "OOM",
+                    f"CUDA out of memory at global_ep={global_ep}; "
+                    f"latest checkpoint preserved at {args.checkpoint}",
+                )
             raise
 
     if start_epoch > args.epochs:
-        print(f"Checkpoint already at epoch >= {args.epochs}: {args.checkpoint}")
+        log_event("TRAIN", f"Checkpoint already at epoch >= {args.epochs}: {args.checkpoint}")
 
     if args.csv and scalarizer.controller.history:
         wh_path = os.path.join(os.path.dirname(os.path.abspath(args.csv)), "weight_history.csv")
@@ -1429,9 +1640,46 @@ def main():
             for rec in scalarizer.controller.history:
                 w.writerow(rec.to_dict())
 
-    print(
-        f"\nSaved checkpoint: {args.checkpoint} "
-        f"(final w_acc={scalarizer.w_accept:.4f}, w_cost={scalarizer.w_cost:.4f})"
+    if warmup_episodes:
+        log_event(
+            "WARMUP",
+            f"COMPLETE | Episodes observed: {min(warmup_episodes, completed_training_episodes)}",
+        )
+    log_event(
+        "TRAIN",
+        f"COMPLETE | Episodes: {completed_training_episodes} | "
+        f"Duration: {format_elapsed(training_duration)}",
+    )
+    aggregate_train_ar = (
+        successful_requests / (successful_requests + failed_requests)
+        if successful_requests + failed_requests
+        else None
+    )
+    final_ar = last_train_ar if last_train_ar is not None else last_eval_ar
+    final_cost = last_train_cost if last_train_cost is not None else last_eval_cost
+    final_ar_text = "N/A" if final_ar is None else f"{final_ar:.4f}"
+    final_cost_text = "N/A" if final_cost is None else f"{final_cost:.2f}"
+    aggregate_ar_text = "N/A" if aggregate_train_ar is None else f"{aggregate_train_ar:.4f}"
+    log_event(
+        "EXPERIMENT",
+        f"SUMMARY | Total elapsed: {format_elapsed(time.perf_counter() - experiment_started)} | "
+        f"Training duration: {format_elapsed(training_duration)} | "
+        f"Evaluation duration: {format_elapsed(evaluation_duration)} | "
+        f"Completed episodes: {completed_training_episodes} | "
+        f"Completed scenarios: {len(completed_scenarios)} | "
+        f"Training successful/failed requests: {successful_requests}/{failed_requests} | "
+        f"Validation successful/failed requests: "
+        f"{evaluation_successful_requests}/{evaluation_failed_requests} | "
+        f"Final AR: {final_ar_text} | Final episode deployment cost: {final_cost_text} | "
+        f"Aggregate training AR: {aggregate_ar_text} | "
+        f"Aggregate training deployment cost: {total_deploy_cost:.2f} | "
+        f"Pareto archive points: {len(pareto_archive)} "
+        f"(front metrics not computed) | Checkpoint: {args.checkpoint} | Results: {args.csv}",
+    )
+    log_event(
+        "CHECKPOINT",
+        f"Final policy weights=({scalarizer.w_accept:.4f}, {scalarizer.w_cost:.4f}) | "
+        f"Checkpoint: {args.checkpoint} | Training log: {args.csv}",
     )
 
 

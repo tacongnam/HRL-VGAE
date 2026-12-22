@@ -36,7 +36,7 @@ from .pareto_indicator import (
     build_empirical_reference_front,
 )
 from .metrics import EpisodeMetrics, MetricsTracker
-from .logger import TrainingLogger
+from .logger import ProgressMonitor, TrainingLogger, format_elapsed, log_event
 from .preference_controller import AdaptivePreferenceController, ControllerUpdateRecord
 
 __all__ = [
@@ -70,6 +70,9 @@ __all__ = [
     "EpisodeMetrics",
     "MetricsTracker",
     "TrainingLogger",
+    "ProgressMonitor",
+    "format_elapsed",
+    "log_event",
     "AdaptivePreferenceController",
     "ControllerUpdateRecord",
 ]

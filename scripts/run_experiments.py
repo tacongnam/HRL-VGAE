@@ -32,11 +32,25 @@ from utils import (
     ParetoScalarizer,
     cost_reference_bounds_for_paths,
 )
+from utils.logger import ProgressMonitor, log_event, format_elapsed
 
 TOPOLOGIES = ("NSF", "CONUS", "COGENT")
 DISTRIBUTIONS = ("Uniform", "Rural", "Urban", "Centers")
 WORKLOADS = ("Easy", "Normal", "Hard")
 DEFAULT_SEED = 42
+
+
+def _report_episode_progress(monitor, progress):
+    monitor.report(
+        f"Accepted: {progress['accepted']} | Rejected: {progress['rejected']} | "
+        f"AR: {progress['acceptance_ratio']:.3f} | "
+        f"Cost: {progress['total_deploy_cost']:.2f} | "
+        f"VGAE updates: {progress['vgae_updates']} | "
+        f"HL updates: {progress['hl_updates']} | LL updates: {progress['ll_updates']}",
+        current=progress["requests_processed"],
+        total=progress["total_requests"],
+        unit="requests",
+    )
 
 
 def get_git_commit() -> Optional[str]:
@@ -129,28 +143,42 @@ def _select_validation_weight(
         evaluation_role="validation",
         allow_legacy_metadata=allow_legacy_metadata,
     )
-    G, reqs, _, topo_id = parse_episode(val_episode_path)
+    with ProgressMonitor("SCENARIO_LOADING", f"Loading validation scenario: {val_episode_path}"):
+        G, reqs, _, topo_id = parse_episode(val_episode_path)
     cost_bounds = cost_reference_bounds_for_paths([val_episode_path], cfg)[
         str(Path(val_episode_path).resolve())
     ]
     best_w, best_score = 0.5, -1e18
     with torch.no_grad():
-        for w in candidates:
+        for candidate_index, w in enumerate(candidates, start=1):
             set_seeds(DEFAULT_SEED)
             hl_agent._tie_rng = random.Random(DEFAULT_SEED)
             ll_agent._tie_rng = random.Random(DEFAULT_SEED + 1)
             env = NFVEnvironment(cfg)
             env.reset(G, reqs, topology_id=topo_id)
-            st = run_episode(
-                env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
-                train=False, fixed_weight=(w, 1.0 - w),
-                cost_reference_bounds=cost_bounds,
-            )
+            with ProgressMonitor(
+                "EVAL",
+                f"Validation scenario | Seed: {DEFAULT_SEED} | "
+                f"Weight candidate: {candidate_index}/{len(candidates)}",
+            ) as monitor:
+                st = run_episode(
+                    env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
+                    train=False, fixed_weight=(w, 1.0 - w),
+                    cost_reference_bounds=cost_bounds,
+                    progress_callback=lambda progress: _report_episode_progress(
+                        monitor, progress
+                    ),
+                )
             ar = float(st["acceptance_ratio"])
             cpa = float(st["avg_cost_per_accepted"])
             target_ar = cfg.pareto.target_ar if cfg.pareto.target_ar is not None else 0.8
             budget = cfg.pareto.cost_budget if cfg.pareto.cost_budget is not None else max(1.0, cpa)
             score = ar - max(0.0, target_ar - ar) - 0.1 * max(0.0, (cpa - budget) / max(1.0, budget))
+            log_event(
+                "EVAL",
+                f"Validation weight {candidate_index}/{len(candidates)} | "
+                f"w_accept={w:.2f} | AR={ar:.4f} | Cost/request={cpa:.2f} | Score={score:.4f}",
+            )
             if score > best_score:
                 best_score, best_w = score, w
     return float(best_w)
@@ -218,7 +246,8 @@ def _run_single_method_eval(
         ll_agent.epsilon = 0.0
         ckpt_used = checkpoint if checkpoint else "heuristic_baseline"
 
-    G, reqs, _, topo_id = parse_episode(scenario_path)
+    with ProgressMonitor("SCENARIO_LOADING", f"Loading evaluation scenario: {scenario_path}"):
+        G, reqs, _, topo_id = parse_episode(scenario_path)
     cost_bounds = cost_reference_bounds_for_paths([scenario_path], cfg_run)[
         str(Path(scenario_path).resolve())
     ]
@@ -232,7 +261,11 @@ def _run_single_method_eval(
         scalarizer.controller.set_weight(float(fixed_weight[0]))
 
     t0 = time.perf_counter()
-    with torch.no_grad():
+    with torch.no_grad(), ProgressMonitor(
+        "EVAL",
+        f"Scenario: {Path(scenario_path).parent.name} | Method: {method_name} | "
+        f"Seed: {DEFAULT_SEED}",
+    ) as monitor:
         stats = run_episode(
             env, vgae, hl_agent, ll_agent, None, scalarizer, cfg_run, device,
             train=False,
@@ -240,6 +273,7 @@ def _run_single_method_eval(
             online_adaptation=online_adaptation,
             adaptation_window_size=window_size,
             cost_reference_bounds=cost_bounds,
+            progress_callback=lambda progress: _report_episode_progress(monitor, progress),
         )
     exec_time = time.perf_counter() - t0
 
@@ -286,6 +320,12 @@ def _run_single_method_eval(
         **adapt_metrics,
         "status": "ok",
     }
+    log_event(
+        "EVAL",
+        f"Scenario COMPLETE | {Path(scenario_path).parent.name} | Method: {method_name} | "
+        f"Accepted: {accepted} | Rejected: {rejected} | AR: {row['acceptance_ratio']:.4f} | "
+        f"Cost: {total_cost:.2f} | Elapsed: {format_elapsed(exec_time)}",
+    )
     return row, win_logs
 
 
@@ -311,6 +351,12 @@ def _write_json(path: str, payload: Any) -> None:
 
 
 def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
+    experiment_started = time.perf_counter()
+    log_event(
+        "EXPERIMENT",
+        f"START | Single-scenario study: {args.study} | "
+        f"Scenario: {args.topology}-{args.distribution}-{args.workload}",
+    )
     scen_path = resolve_scenario_path(args.topology, args.distribution, args.workload, scenario_file=args.scenario_file)
     if not os.path.isfile(scen_path):
         raise FileNotFoundError(f"Selected scenario file not found: {scen_path}")
@@ -459,17 +505,28 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
             "config": asdict(cfg),
         },
     )
-    print(f"[single_scenario:{args.study}] scenario={scen_id} | rows={len(rows)} -> {out_dir}")
+    log_event(
+        "EXPERIMENT",
+        f"COMPLETE | Study: {args.study} | Scenario: {scen_id} | "
+        f"Runs: {len(rows)} | Duration: {format_elapsed(time.perf_counter() - experiment_started)} | "
+        f"Results: {out_dir}",
+    )
     return out_dir
 
 
 def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
+    experiment_started = time.perf_counter()
     scenarios = enumerate_36_scenarios()
     base_dir = os.path.join(args.results_dir, "full_evaluation", "36_scenarios")
     os.makedirs(base_dir, exist_ok=True)
     summary_rows: List[Dict[str, Any]] = []
 
-    for topo, dist, wl, key in scenarios:
+    log_event("EVAL", f"START | Full evaluation | Scenarios: {len(scenarios)} | Seed: {DEFAULT_SEED}")
+    for scenario_index, (topo, dist, wl, key) in enumerate(scenarios, start=1):
+        log_event(
+            "EVAL",
+            f"Scenario {scenario_index}/{len(scenarios)} START | {key}",
+        )
         scen_path = resolve_scenario_path(topo, dist, wl)
         ckpt_path = (
             args.checkpoint_template.format(
@@ -493,6 +550,7 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
                 "workload": wl,
                 "status": f"failed: {err}",
             })
+            log_event("EVAL", f"Scenario {scenario_index}/{len(scenarios)} FAILED | {key} | {err}")
             continue
 
         row, wlogs = _run_single_method_eval(
@@ -528,9 +586,14 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
                 "config": asdict(cfg),
             },
         )
+        log_event("EVAL", f"Scenario {scenario_index}/{len(scenarios)} COMPLETE | {key}")
 
     _write_csv(os.path.join(base_dir, "summary_36_scenarios.csv"), summary_rows)
-    print(f"[full_36_scenarios] scenarios={len(scenarios)} | rows={len(summary_rows)} -> {base_dir}")
+    log_event(
+        "EVAL",
+        f"Aggregation COMPLETE | Scenarios: {len(scenarios)} | Runs: {len(summary_rows)} | "
+        f"Duration: {format_elapsed(time.perf_counter() - experiment_started)} | Results: {base_dir}",
+    )
     return base_dir
 
 
@@ -570,6 +633,7 @@ def main():
     parser.add_argument("--chebyshev-rho", type=float, default=0.05)
     args = parser.parse_args()
 
+    log_event("EXPERIMENT", f"START | Mode: {args.mode} | Study: {args.study}")
     experiment_config = load_experiment_config()
     topology, distribution, workload = resolve_scenario(
         experiment_config,

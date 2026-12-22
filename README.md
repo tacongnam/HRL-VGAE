@@ -59,6 +59,9 @@ python scripts/train.py --train-file data/testcase/cogent_uniform_normal.json \
 | `--save-replay-buffer` | Lưu cả replay buffer, cần đặt ở lần chạy trước khi resume |
 | `--temporal` | Bật temporal cell (mặc định tắt) |
 | `--controller-mode` | `adaptive` (mặc định), `ar_only`, `fixed`, `random_continuous`, `operational_feedback` |
+| `--log-interval-steps` / `--log-interval-seconds` | Tần suất log tiến độ (mặc định 25 request và 30 giây) |
+
+Các log tiến độ có timestamp, được flush ngay, bao gồm request/update hiện tại và heartbeat định kỳ cho các thao tác kéo dài. Log tổng kết ở cuối lần chạy chứa thời gian train/eval, AR, chi phí, checkpoint và đường dẫn kết quả.
 
 Chế độ `operational_feedback` bắt buộc có ngưỡng:
 
@@ -81,6 +84,8 @@ python scripts/evaluate.py --ar-cost-only \
 ```
 
 Thêm `--controller-mode adaptive --online-adaptation --window-size 50` để cập nhật trọng số theo cửa sổ request.
+
+`evaluate.py` cũng nhận `--log-interval-steps` và `--log-interval-seconds` để điều chỉnh tần suất báo tiến độ request trong khi đánh giá.
 
 Đánh giá toàn bộ test set:
 

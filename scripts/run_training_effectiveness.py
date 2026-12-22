@@ -25,6 +25,41 @@ from models import MNVGAE
 from scripts.train import run_episode, set_seeds
 from utils.pareto import ParetoScalarizer
 from utils.stats_agg import bootstrap_ci, descriptive_stats
+from utils.logger import ProgressMonitor, format_elapsed, log_event
+
+
+def _run_monitored_episode(
+    env,
+    vgae,
+    hl,
+    ll,
+    vgae_opt,
+    scalarizer,
+    cfg,
+    device,
+    *,
+    stage: str,
+    detail: str,
+    **kwargs,
+):
+    with ProgressMonitor(stage, detail) as monitor:
+        def report_progress(progress):
+            monitor.report(
+                f"Accepted: {progress['accepted']} | Rejected: {progress['rejected']} | "
+                f"AR: {progress['acceptance_ratio']:.3f} | "
+                f"Cost: {progress['total_deploy_cost']:.2f} | "
+                f"VGAE updates: {progress['vgae_updates']} | "
+                f"HL updates: {progress['hl_updates']} | LL updates: {progress['ll_updates']}",
+                current=progress["requests_processed"],
+                total=progress["total_requests"],
+                unit="requests",
+            )
+
+        return run_episode(
+            env, vgae, hl, ll, vgae_opt, scalarizer, cfg, device,
+            progress_callback=report_progress,
+            **kwargs,
+        )
 
 
 def _make_models(cfg: Config, device: torch.device, freeze_vgae: bool = False, freeze_rl: bool = False):
@@ -52,9 +87,21 @@ def _eval_once(cfg: Config, vgae, hl, ll, device: torch.device, eval_seed: int =
     hl.epsilon = 0.0
     ll.epsilon = 0.0
     t0 = time.perf_counter()
-    res = run_episode(env, vgae, hl, ll, None, sc, cfg, device, train=False)
+    res = _run_monitored_episode(
+        env, vgae, hl, ll, None, sc, cfg, device,
+        stage="EVAL",
+        detail=f"Evaluation scenario | Seed: {eval_seed}",
+        train=False,
+    )
     dt = time.perf_counter() - t0
     hl.epsilon, ll.epsilon = hl_eps, ll_eps
+    log_event(
+        "EVAL",
+        f"COMPLETE | Seed: {eval_seed} | Requests: {res.get('generated_requests', 0)} | "
+        f"Accepted: {res.get('accepted', 0)} | Rejected: {res.get('rejected', 0)} | "
+        f"AR: {res['acceptance_ratio']:.4f} | Cost: {res['total_deploy_cost']:.2f} | "
+        f"Elapsed: {format_elapsed(dt)}",
+    )
     return {
         "acc_ratio": float(res["acceptance_ratio"]),
         "deploy_cost": float(res["total_deploy_cost"]),
@@ -71,7 +118,8 @@ def run_exp1_trained_vs_untrained(cfg: Config, device: torch.device, out_dir: Pa
         ("frozen_rl", epochs, False, True),
     ]
     rows = []
-    for name, ep, f_vgae, f_rl in variants:
+    for variant_index, (name, ep, f_vgae, f_rl) in enumerate(variants, start=1):
+        log_event("EXPERIMENT", f"Variant {variant_index}/{len(variants)} START | {name}")
         set_seeds(cfg.train.seed)
         vgae, hl, ll, vgae_opt = _make_models(cfg, device, freeze_vgae=f_vgae, freeze_rl=f_rl)
         sc = ParetoScalarizer(cfg)
@@ -79,10 +127,16 @@ def run_exp1_trained_vs_untrained(cfg: Config, device: torch.device, out_dir: Pa
         t0 = time.perf_counter()
         for e in range(ep):
             env.reset()
-            run_episode(env, vgae, hl, ll, vgae_opt, sc, cfg, device, train=not f_rl)
+            _run_monitored_episode(
+                env, vgae, hl, ll, vgae_opt, sc, cfg, device,
+                stage="TRAIN" if not f_rl else "EVAL",
+                detail=f"Variant: {name} | Episode: {e + 1}/{ep}",
+                train=not f_rl,
+            )
         train_time = time.perf_counter() - t0
         ev = _eval_once(cfg, vgae, hl, ll, device)
         rows.append({"variant": name, "epochs": ep, "train_time_s": train_time, **ev})
+        log_event("EXPERIMENT", f"Variant {variant_index}/{len(variants)} COMPLETE | {name}")
     _write_csv(out_dir / "exp1_trained_vs_untrained.csv", rows)
     return rows
 
@@ -95,9 +149,15 @@ def run_exp2_convergence(cfg: Config, device: torch.device, out_dir: Path, epoch
     rows = []
     cum_time = 0.0
     for e in range(1, epochs + 1):
+        log_event("TRAIN", f"Convergence episode {e}/{epochs} START")
         t0 = time.perf_counter()
         env.reset()
-        tr = run_episode(env, vgae, hl, ll, vgae_opt, sc, cfg, device, train=True)
+        tr = _run_monitored_episode(
+            env, vgae, hl, ll, vgae_opt, sc, cfg, device,
+            stage="TRAIN",
+            detail=f"Convergence episode {e}/{epochs}",
+            train=True,
+        )
         ep_time = time.perf_counter() - t0
         cum_time += ep_time
         ev = _eval_once(cfg, vgae, hl, ll, device)
@@ -117,6 +177,7 @@ def run_exp2_convergence(cfg: Config, device: torch.device, out_dir: Path, epoch
 def run_exp3_budget(cfg: Config, device: torch.device, out_dir: Path, budgets: List[int]):
     rows = []
     for b in budgets:
+        log_event("EXPERIMENT", f"Budget {b} START | Episodes: {b}")
         set_seeds(cfg.train.seed)
         vgae, hl, ll, vgae_opt = _make_models(cfg, device)
         sc = ParetoScalarizer(cfg)
@@ -124,10 +185,16 @@ def run_exp3_budget(cfg: Config, device: torch.device, out_dir: Path, budgets: L
         t0 = time.perf_counter()
         for e in range(b):
             env.reset()
-            run_episode(env, vgae, hl, ll, vgae_opt, sc, cfg, device, train=True)
+            _run_monitored_episode(
+                env, vgae, hl, ll, vgae_opt, sc, cfg, device,
+                stage="TRAIN",
+                detail=f"Budget: {b} | Episode: {e + 1}/{b}",
+                train=True,
+            )
         train_time = time.perf_counter() - t0
         ev = _eval_once(cfg, vgae, hl, ll, device)
         rows.append({"budget_epochs": b, "train_time_s": train_time, **ev})
+        log_event("EXPERIMENT", f"Budget {b} COMPLETE")
     _write_csv(out_dir / "exp3_budget_sensitivity.csv", rows)
     return rows
 
@@ -135,6 +202,7 @@ def run_exp3_budget(cfg: Config, device: torch.device, out_dir: Path, budgets: L
 def run_exp5_multiseed(cfg: Config, device: torch.device, out_dir: Path, seeds: List[int], epochs: int = 10):
     per_run = []
     for s in seeds:
+        log_event("EXPERIMENT", f"Seed {s} START | Episodes: {epochs}")
         cfg_run = copy.deepcopy(cfg)
         cfg_run.train.seed = int(s)
         set_seeds(s)
@@ -144,10 +212,16 @@ def run_exp5_multiseed(cfg: Config, device: torch.device, out_dir: Path, seeds: 
         t0 = time.perf_counter()
         for e in range(epochs):
             env.reset()
-            run_episode(env, vgae, hl, ll, vgae_opt, sc, cfg_run, device, train=True)
+            _run_monitored_episode(
+                env, vgae, hl, ll, vgae_opt, sc, cfg_run, device,
+                stage="TRAIN",
+                detail=f"Seed: {s} | Episode: {e + 1}/{epochs}",
+                train=True,
+            )
         train_time = time.perf_counter() - t0
         ev = _eval_once(cfg_run, vgae, hl, ll, device, eval_seed=9000 + s)
         per_run.append({"seed": s, "train_time_s": train_time, **ev})
+        log_event("EXPERIMENT", f"Seed {s} COMPLETE")
     _write_csv(out_dir / "exp5_multiseed_runs.csv", per_run)
 
     summary = {}
@@ -170,7 +244,12 @@ def run_exp6_cost_vs_perf(cfg: Config, device: torch.device, out_dir: Path, epoc
     t0 = time.perf_counter()
     for e in range(epochs):
         env.reset()
-        run_episode(env, vgae, hl, ll, vgae_opt, sc, cfg, device, train=True)
+        _run_monitored_episode(
+            env, vgae, hl, ll, vgae_opt, sc, cfg, device,
+            stage="TRAIN",
+            detail=f"Cost-performance episode {e + 1}/{epochs}",
+            train=True,
+        )
     train_time = time.perf_counter() - t0
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -202,6 +281,7 @@ def _write_csv(path: Path, rows: List[Dict]):
 
 
 def main():
+    experiment_started = time.perf_counter()
     p = argparse.ArgumentParser(description="HRL-VGAE Training Effectiveness Experiments")
     p.add_argument("--exp", choices=["exp1", "exp2", "exp3", "exp5", "exp6", "all"], default="all")
     p.add_argument("--nodes", type=int, default=20)
@@ -212,6 +292,10 @@ def main():
     p.add_argument("--budgets", type=int, nargs="+", default=[0, 5, 10, 20])
     args = p.parse_args()
 
+    log_event(
+        "EXPERIMENT",
+        f"START | Training-effectiveness study: {args.exp} | Epochs: {args.epochs}",
+    )
     cfg = Config()
     cfg.network.num_nodes = args.nodes
     cfg.train.episode_horizon = args.horizon
@@ -228,7 +312,11 @@ def main():
         run_exp5_multiseed(cfg, device, out_dir, seeds=args.seeds, epochs=args.epochs)
     if args.exp in ("exp6", "all"):
         run_exp6_cost_vs_perf(cfg, device, out_dir, epochs=args.epochs)
-    print(f"Experiments completed -> {out_dir}")
+    log_event(
+        "EXPERIMENT",
+        f"COMPLETE | Study: {args.exp} | Duration: "
+        f"{format_elapsed(time.perf_counter() - experiment_started)} | Results: {out_dir}",
+    )
 
 
 if __name__ == "__main__":

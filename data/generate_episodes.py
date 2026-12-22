@@ -38,6 +38,7 @@ import networkx as nx
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from utils.logger import ProgressMonitor, log_event
 
 _SCHEME_RANDOM_RATE = {"easy": 0.0, "normal": 0.5, "hard": 1.0}
 
@@ -648,6 +649,11 @@ def main():
     parser.add_argument("--delay-ratio-max", type=float, default=1.2)
     args = parser.parse_args()
 
+    log_event(
+        "DATA_GENERATION",
+        f"START | Episodes: {args.num_episodes} | Duration: {args.sim_duration} | Seed: {args.seed}",
+    )
+
     # Load topology
     with open(args.topology) as f:
         topo = json.load(f)
@@ -661,10 +667,10 @@ def main():
 
     if args.infer_cfg and R_existing:
         req_cfg = _infer_request_config(R_existing, num_nodes, num_vnf_types)
-        print("Inferred request config from topology R list.")
+        log_event("DATA_GENERATION", "Inferred request config from topology R list")
     else:
         req_cfg = _default_request_config(num_nodes, num_vnf_types)
-        print("Using baseline request config.")
+        log_event("DATA_GENERATION", "Using baseline request config")
 
     req_cfg["scheme"] = args.scheme
     if args.arrival_rate is not None:
@@ -676,56 +682,78 @@ def main():
     req_cfg["bandwidth_r"] = (bw_lo, bw_hi)
     req_cfg["delay_ratio"] = (args.delay_ratio_min, args.delay_ratio_max)
 
-    print(
-        f"Topology  : {args.topology}  ({num_nodes} nodes, {len(E)} edges, {num_vnf_types} VNF types)"
+    log_event(
+        "DATA_GENERATION",
+        f"Topology: {args.topology} ({num_nodes} nodes, {len(E)} edges, {num_vnf_types} VNF types)",
     )
-    print(
-        f"Config    : arrival_rate={req_cfg['arrival_rate']:.3f}  scheme={req_cfg['scheme']}"
-        f"  T={args.sim_duration}  episodes={args.num_episodes}  seed={args.seed}"
+    log_event(
+        "DATA_GENERATION",
+        f"Config: arrival_rate={req_cfg['arrival_rate']:.3f} | scheme={req_cfg['scheme']} | "
+        f"T={args.sim_duration} | episodes={args.num_episodes} | seed={args.seed}",
     )
-    print(f"Output    : {args.out_dir}/\n")
+    log_event("DATA_GENERATION", f"Output: {args.out_dir}")
 
     os.makedirs(args.out_dir, exist_ok=True)
     master_rng = np.random.default_rng(args.seed)
 
-    for ep in range(args.num_episodes):
-        ep_seed = int(master_rng.integers(0, 2**31))
-        out_path = os.path.join(args.out_dir, f"episode_{ep:04d}.json")
-        if os.path.isfile(out_path):
-            _require_reusable_episode(out_path, R_existing, args.sim_duration)
-            print(
-                f"  Ep {ep + 1:4d}/{args.num_episodes} | exists (reusing) | {os.path.basename(out_path)}"
+    with ProgressMonitor(
+        "DATA_GENERATION",
+        f"Generating {args.num_episodes} episodes into {args.out_dir}",
+    ) as monitor:
+        for ep in range(args.num_episodes):
+            ep_seed = int(master_rng.integers(0, 2**31))
+            out_path = os.path.join(args.out_dir, f"episode_{ep:04d}.json")
+            if os.path.isfile(out_path):
+                _require_reusable_episode(out_path, R_existing, args.sim_duration)
+                log_event(
+                    "DATA_GENERATION",
+                    f"Episode {ep + 1}/{args.num_episodes} | Reusing {os.path.basename(out_path)}",
+                )
+                monitor.report(
+                    "Reusing existing episode",
+                    current=ep + 1,
+                    total=args.num_episodes,
+                    unit="episodes",
+                )
+                continue
+            ep_rng = np.random.default_rng(ep_seed)
+            R = generate_requests(
+                V,
+                E,
+                F,
+                args.sim_duration,
+                ep_rng,
+                arrival_rate=req_cfg["arrival_rate"],
+                bandwidth=req_cfg["bandwidth_r"],
+                delay_ratio=req_cfg["delay_ratio"],
+                segments=req_cfg["segments"],
+                scheme=req_cfg["scheme"],
+                chain_lengths=req_cfg.get("chain_lengths"),
+                bandwidth_values=req_cfg.get("bandwidth_values"),
             )
-            continue
-        ep_rng = np.random.default_rng(ep_seed)
-        R = generate_requests(
-            V,
-            E,
-            F,
-            args.sim_duration,
-            ep_rng,
-            arrival_rate=req_cfg["arrival_rate"],
-            bandwidth=req_cfg["bandwidth_r"],
-            delay_ratio=req_cfg["delay_ratio"],
-            segments=req_cfg["segments"],
-            scheme=req_cfg["scheme"],
-            chain_lengths=req_cfg.get("chain_lengths"),
-            bandwidth_values=req_cfg.get("bandwidth_values"),
-        )
-        episode = {"V": V, "E": E, "F": F, "R": R}
-        if R_existing:
-            valid, reason = validate_generated_episode(episode, R_existing, args.sim_duration)
-            if not valid:
-                print(f"  WARNING: generated episode differs from source scenario: {reason}")
-        with open(out_path, "x", encoding="utf-8") as f:
-            json.dump(episode, f, indent=2)
-        print(
-            f"  Ep {ep + 1:4d}/{args.num_episodes} | requests={len(R):5d} | seed={ep_seed} | {os.path.basename(out_path)}"
-        )
+            episode = {"V": V, "E": E, "F": F, "R": R}
+            if R_existing:
+                valid, reason = validate_generated_episode(episode, R_existing, args.sim_duration)
+                if not valid:
+                    log_event("WARNING", f"Generated episode differs from source scenario: {reason}")
+            with open(out_path, "x", encoding="utf-8") as f:
+                json.dump(episode, f, indent=2)
+            log_event(
+                "DATA_GENERATION",
+                f"Episode {ep + 1}/{args.num_episodes} | Requests: {len(R)} | "
+                f"Seed: {ep_seed} | File: {os.path.basename(out_path)}",
+            )
+            monitor.report(
+                f"Generated requests: {len(R)}",
+                current=ep + 1,
+                total=args.num_episodes,
+                unit="episodes",
+            )
 
-    print(f"\nDone. {args.num_episodes} episodes → {os.path.abspath(args.out_dir)}/")
-    print(
-        "Reproducibility: re-run with same --topology + --seed + --num-episodes to get identical files."
+    log_event(
+        "DATA_GENERATION",
+        f"COMPLETE | Episodes: {args.num_episodes} | Output: {os.path.abspath(args.out_dir)} | "
+        "Reproducible with the same topology, seed, and episode count",
     )
 
 

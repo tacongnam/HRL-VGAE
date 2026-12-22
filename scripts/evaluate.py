@@ -36,6 +36,7 @@ from utils.experiment_metadata import (
     validate_evaluation_split,
 )
 from utils.pareto_metrics import compute_hv
+from utils.logger import ProgressMonitor, format_elapsed, log_event
 
 DEFAULT_SEED = 42
 DEFAULT_HV_EPS = 1e-2
@@ -97,7 +98,8 @@ def _load_checkpoint(
     evaluation_role: str = "test",
     allow_legacy_metadata: bool = False,
 ):
-    ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+    with ProgressMonitor("CHECKPOINT", f"Loading evaluation checkpoint: {checkpoint}"):
+        ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     ckpt_ablation = ckpt.get("ablation_mode")
     expected_ablation = (
         cfg.train.ablation_mode if expected_ablation is None else expected_ablation
@@ -135,9 +137,9 @@ def _load_checkpoint(
                 evaluation_paths, experiment_metadata, role=evaluation_role
             )
         elif allow_legacy_metadata:
-            print(
-                f"[WARN] Legacy checkpoint {checkpoint}: evaluation split is unverified.",
-                flush=True,
+            log_event(
+                "WARNING",
+                f"Legacy checkpoint {checkpoint}: evaluation split is unverified.",
             )
 
     vgae = MNVGAE(cfg).to(device)
@@ -214,7 +216,8 @@ def _eval_ar_cost(args):
     _apply_eval_cfg(args, cfg)
     device = _resolve_device()
     override_mode = getattr(args, "controller_mode", None)
-    paths = _resolve_episode_paths(args)
+    with ProgressMonitor("SCENARIO_LOADING", "Resolving evaluation episode paths"):
+        paths = _resolve_episode_paths(args)
     vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
         args.checkpoint,
         cfg,
@@ -228,22 +231,23 @@ def _eval_ar_cost(args):
     checkpoint_w_acc = float(scalarizer.w_accept)
     checkpoint_w_cost = float(scalarizer.w_cost)
     checkpoint_preference_state = scalarizer.state_dict()
-    print(
-        f"[run] checkpoint={args.checkpoint} | mode={scalarizer.controller.mode} | "
+    log_event(
+        "EVAL",
+        f"START | Checkpoint: {args.checkpoint} | Mode: {scalarizer.controller.mode} | "
         f"checkpoint_weight=({checkpoint_w_acc:.4f}, {checkpoint_w_cost:.4f}) | "
         "episode_start=checkpoint_preference_state | "
         f"reset_weight={cfg.inference.reset_weight} | "
         f"online_adaptation={cfg.inference.online_adaptation} (window={cfg.inference.window_size})",
-        flush=True,
     )
 
     cost_bounds = cost_reference_bounds_for_paths(paths, cfg)
     if not paths:
-        print(f"[run] WARNING: no episodes found under data-dir={args.data_dir}")
+        log_event("WARNING", f"No episodes found under data-dir={args.data_dir}")
 
     results = []
     with torch.no_grad():
-        for path in paths:
+        eval_started = time.perf_counter()
+        for scenario_index, path in enumerate(paths, start=1):
             run_initial_w_acc, run_initial_w_cost = _restore_preference_for_test_run(
                 scalarizer,
                 checkpoint_preference_state,
@@ -254,18 +258,43 @@ def _eval_ar_cost(args):
             random.seed(DEFAULT_SEED)
             hl_agent._tie_rng = random.Random(DEFAULT_SEED)
             ll_agent._tie_rng = random.Random(DEFAULT_SEED + 1)
-            G, reqs, _, topo_id = parse_episode(path)
-            env = NFVEnvironment(cfg)
-            env.reset(G, reqs, topology_id=topo_id)
-            t0 = time.perf_counter()
-            stats = run_episode(
-                env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
-                train=False,
-                fixed_weight=None,
-                online_adaptation=cfg.inference.online_adaptation,
-                adaptation_window_size=cfg.inference.window_size,
-                cost_reference_bounds=cost_bounds[str(Path(path).resolve())],
+            scenario = Path(path).parent.name
+            log_event(
+                "EVAL",
+                f"Scenario {scenario_index}/{len(paths)} | {scenario} | "
+                f"Seed: {DEFAULT_SEED} | START",
             )
+            t0 = time.perf_counter()
+            with ProgressMonitor(
+                "EVAL",
+                f"Scenario {scenario_index}/{len(paths)} | {scenario} | Seed: {DEFAULT_SEED}",
+                log_interval_steps=getattr(args, "log_interval_steps", 25),
+                log_interval_seconds=getattr(args, "log_interval_seconds", 30.0),
+            ) as eval_monitor:
+                G, reqs, _, topo_id = parse_episode(path)
+                env = NFVEnvironment(cfg)
+                env.reset(G, reqs, topology_id=topo_id)
+
+                def report_progress(progress):
+                    eval_monitor.report(
+                        f"Scenario: {scenario} | Seed: {DEFAULT_SEED} | "
+                        f"Accepted: {progress['accepted']} | Rejected: {progress['rejected']} | "
+                        f"AR: {progress['acceptance_ratio']:.3f} | "
+                        f"Cost: {progress['total_deploy_cost']:.2f}",
+                        current=progress["requests_processed"],
+                        total=progress["total_requests"],
+                        unit="requests",
+                    )
+
+                stats = run_episode(
+                    env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
+                    train=False,
+                    fixed_weight=None,
+                    online_adaptation=cfg.inference.online_adaptation,
+                    adaptation_window_size=cfg.inference.window_size,
+                    cost_reference_bounds=cost_bounds[str(Path(path).resolve())],
+                    progress_callback=report_progress,
+                )
             exec_time = time.perf_counter() - t0
             accepted = int(stats.get("accepted", 0))
             rejected = int(stats.get("rejected", 0))
@@ -300,13 +329,15 @@ def _eval_ar_cost(args):
                 "ablation": cfg.train.ablation_mode,
             }
             results.append(entry)
-            print(
-                f"  {os.path.basename(path)}  AR={entry['acc_ratio']:.4f}  "
+            log_event(
+                "EVAL",
+                f"Scenario {scenario_index}/{len(paths)} COMPLETE | {os.path.basename(path)} | "
+                f"Accepted: {accepted} | Rejected: {rejected} | AR={entry['acc_ratio']:.4f} | "
                 f"cost_total={entry['deploy_cost']:.2f}  "
                 f"cost_per_accepted={entry['avg_cost_per_accepted']:.2f}  "
                 f"normalized_cost={entry['normalized_cost']}  "
-                f"w=({run_initial_w_acc:.3f}->{entry['final_w_accept']:.3f})  time={exec_time:.2f}s",
-                flush=True,
+                f"w=({run_initial_w_acc:.3f}->{entry['final_w_accept']:.3f})  "
+                f"Elapsed: {format_elapsed(exec_time)}",
             )
 
     _ensure_parent(args.pareto_out)
@@ -314,10 +345,13 @@ def _eval_ar_cost(args):
         json.dump(results, f, indent=2)
 
     if results:
-        print(
-            f"[ar-cost] n={len(results)}  mean_AR={np.mean([e['acc_ratio'] for e in results]):.4f}  "
-            f"mean_cost={np.mean([e['deploy_cost'] for e in results]):.2f}  saved→{args.pareto_out}",
-            flush=True,
+        log_event(
+            "EVAL",
+            f"Aggregation COMPLETE | Scenarios: {len(results)} | "
+            f"mean_AR={np.mean([e['acc_ratio'] for e in results]):.4f} | "
+            f"mean_cost={np.mean([e['deploy_cost'] for e in results]):.2f} | "
+            f"Duration: {format_elapsed(time.perf_counter() - eval_started)} | "
+            f"Results: {args.pareto_out}",
         )
 
 
@@ -327,7 +361,8 @@ def _scan_pareto(args):
     cfg = Config()
     _apply_eval_cfg(args, cfg)
     device = _resolve_device()
-    paths = _resolve_episode_paths(args)
+    with ProgressMonitor("SCENARIO_LOADING", "Resolving Pareto-scan episode paths"):
+        paths = _resolve_episode_paths(args)
     if not paths:
         raise FileNotFoundError("No evaluation episodes were resolved for the Pareto scan.")
     vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
@@ -346,11 +381,21 @@ def _scan_pareto(args):
     results = []
     parsed_cache = {}
     path_errors = {}
-    for path in paths:
-        try:
-            parsed_cache[path] = parse_episode(path)
-        except Exception as exc:
-            path_errors[path] = f"{type(exc).__name__}: {exc}"
+    with ProgressMonitor(
+        "SCENARIO_LOADING",
+        f"Parsing {len(paths)} scenarios for a {len(weights)}-weight Pareto scan",
+    ) as parse_monitor:
+        for index, path in enumerate(paths, start=1):
+            try:
+                parsed_cache[path] = parse_episode(path)
+            except Exception as exc:
+                path_errors[path] = f"{type(exc).__name__}: {exc}"
+            parse_monitor.report(
+                f"Scenario: {Path(path).parent.name}",
+                current=index,
+                total=len(paths),
+                unit="scenarios",
+            )
     valid_paths = [path for path in paths if path in parsed_cache]
     cost_bounds = {}
     bounds_error = None
@@ -360,10 +405,18 @@ def _scan_pareto(args):
         except Exception as exc:
             bounds_error = f"{type(exc).__name__}: {exc}"
 
+    total_evaluations = len(paths) * len(weights)
+    completed_evaluations = 0
+    eval_started = time.perf_counter()
+    log_event(
+        "EVAL",
+        f"START | Pareto scan | Scenarios: {len(paths)} | Weights: {len(weights)} | "
+        f"Seeds: {DEFAULT_SEED}",
+    )
     with torch.no_grad():
         for w_acc in weights:
             w_cost = 1.0 - w_acc
-            for path in paths:
+            for scenario_index, path in enumerate(paths, start=1):
                 entry = {
                     "w_accept": w_acc,
                     "w_cost": w_cost,
@@ -378,6 +431,12 @@ def _scan_pareto(args):
                 if error is not None:
                     entry.update({"scan_status": "failed", "error": error})
                     results.append(entry)
+                    completed_evaluations += 1
+                    log_event(
+                        "EVAL",
+                        f"Scenario {scenario_index}/{len(paths)} | {Path(path).parent.name} | "
+                        f"w_accept={w_acc:.2f} | FAILED: {error}",
+                    )
                     continue
                 try:
                     random.seed(DEFAULT_SEED)
@@ -386,11 +445,29 @@ def _scan_pareto(args):
                     G, reqs, _, topo_id = parsed_cache[path]
                     env = NFVEnvironment(cfg)
                     env.reset(G, reqs, topology_id=topo_id)
-                    stats = run_episode(
-                        env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
-                        train=False, fixed_weight=(w_acc, w_cost),
-                        cost_reference_bounds=cost_bounds[str(Path(path).resolve())],
-                    )
+                    with ProgressMonitor(
+                        "EVAL",
+                        f"Scenario {scenario_index}/{len(paths)} | {Path(path).parent.name} | "
+                        f"Seed: {DEFAULT_SEED} | Weight: ({w_acc:.2f}, {w_cost:.2f})",
+                        log_interval_steps=getattr(args, "log_interval_steps", 25),
+                        log_interval_seconds=getattr(args, "log_interval_seconds", 30.0),
+                    ) as eval_monitor:
+                        def report_progress(progress):
+                            eval_monitor.report(
+                                f"Accepted: {progress['accepted']} | Rejected: {progress['rejected']} | "
+                                f"AR: {progress['acceptance_ratio']:.3f} | "
+                                f"Cost: {progress['total_deploy_cost']:.2f}",
+                                current=progress["requests_processed"],
+                                total=progress["total_requests"],
+                                unit="requests",
+                            )
+
+                        stats = run_episode(
+                            env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
+                            train=False, fixed_weight=(w_acc, w_cost),
+                            cost_reference_bounds=cost_bounds[str(Path(path).resolve())],
+                            progress_callback=report_progress,
+                        )
                     accepted = int(stats.get("accepted", 0))
                     deploy_cost = float(stats["total_deploy_cost"])
                     entry.update({
@@ -410,24 +487,39 @@ def _scan_pareto(args):
                         {"scan_status": "failed", "error": f"{type(exc).__name__}: {exc}"}
                     )
                 results.append(entry)
+                completed_evaluations += 1
+                log_event(
+                    "EVAL",
+                    f"Scenario {scenario_index}/{len(paths)} | {Path(path).parent.name} | "
+                    f"Weight: ({w_acc:.2f}, {w_cost:.2f}) | "
+                    f"Requests: {entry.get('accepted', 0) + entry.get('rejected', 0)} | "
+                    f"AR: {entry.get('acc_ratio', 'N/A')} | "
+                    f"Cost: {entry.get('deploy_cost', 'N/A')} | "
+                    f"Scan: {completed_evaluations}/{total_evaluations}",
+                )
             w_entries = [e for e in results if abs(e["w_accept"] - w_acc) < 1e-9]
             completed = [e for e in w_entries if e["scan_status"] == "completed"]
             norm_costs = [e["normalized_cost"] for e in completed if e["normalized_cost"] is not None]
             norm_cost_text = f"{np.mean(norm_costs):.4f}" if norm_costs else "N/A"
             if completed:
-                print(
-                    f"  w_accept={w_acc:.2f}  "
+                log_event(
+                    "EVAL",
+                    f"Weight aggregation COMPLETE | w_accept={w_acc:.2f} | "
                     f"acc={np.mean([e['acc_ratio'] for e in completed]):.4f}  "
                     f"cost_total={np.mean([e['deploy_cost'] for e in completed]):.2f}  "
-                    f"normalized_cost={norm_cost_text}"
+                    f"normalized_cost={norm_cost_text}",
                 )
             else:
-                print(f"  w_accept={w_acc:.2f}  acc=N/A  cost_total=N/A")
+                log_event("EVAL", f"Weight aggregation COMPLETE | w_accept={w_acc:.2f} | no completed points")
 
     _ensure_parent(args.pareto_out)
     with open(args.pareto_out, "w") as f:
         json.dump(results, f, indent=2)
-    print(f"Pareto scan saved → {args.pareto_out}  ({len(results)} entries)")
+    log_event(
+        "EVAL",
+        f"Pareto scan COMPLETE | {len(results)} entries | "
+        f"Duration: {format_elapsed(time.perf_counter() - eval_started)} | Results: {args.pareto_out}",
+    )
     if args.compute_hv:
         ref_pt = np.array([args.ref_acc, -args.ref_cost], dtype=np.float64) if (args.ref_acc is not None and args.ref_cost is not None) else None
         compute_hv(
@@ -495,6 +587,8 @@ def main():
     parser.add_argument("--cost-budget", type=float, default=None)
     parser.add_argument("--online-adaptation", action="store_true")
     parser.add_argument("--window-size", type=int, default=50)
+    parser.add_argument("--log-interval-steps", type=int, default=25)
+    parser.add_argument("--log-interval-seconds", type=float, default=30.0)
     parser.add_argument("--reset-weight", action="store_true")
     parser.add_argument("--temporal", action="store_true")
     parser.add_argument("--no-gru", action="store_true")
@@ -506,6 +600,7 @@ def main():
     parser.add_argument("--difficulty", "--workload", dest="difficulty", type=str, default=None)
     args = parser.parse_args()
 
+    log_event("EVAL", "START | Initializing evaluation")
     experiment_config = load_experiment_config()
     topology, distribution, difficulty = resolve_scenario(
         experiment_config,
@@ -523,13 +618,17 @@ def main():
             experiment_config, topology, distribution, difficulty, args.ablation
         )
     if args.episodes is None and not args.single_episode:
-        args.episodes = resolve_config_episode_paths(
-            experiment_config,
-            topology,
-            distribution,
-            difficulty,
-            args.max_episodes,
-        )
+        with ProgressMonitor(
+            "SCENARIO_LOADING",
+            f"Resolving test episodes for {topology}-{distribution}-{difficulty}",
+        ):
+            args.episodes = resolve_config_episode_paths(
+                experiment_config,
+                topology,
+                distribution,
+                difficulty,
+                args.max_episodes,
+            )
     if args.pareto_out is None:
         args.pareto_out = resolve_output_path(
             experiment_config, topology, distribution, difficulty, args.ablation

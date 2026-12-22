@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from typing import Optional
 
 import numpy as np
@@ -14,6 +15,7 @@ from utils.pareto import (
     filter_pareto_2d_min,
     pareto_front,
 )
+from utils.logger import ProgressMonitor, format_elapsed, log_event
 
 
 def ensure_parent(path: str) -> None:
@@ -187,10 +189,13 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
                baseline_json: str = "", ref_point: Optional[np.ndarray] = None,
                ref_front_json: str = "", c_min_override: Optional[float] = None,
                c_max_override: Optional[float] = None) -> dict:
+    operation_started = time.perf_counter()
+    log_event("PARETO", f"START | Extracting fronts and computing metrics from {scan_json}")
     if not os.path.isfile(scan_json):
         raise FileNotFoundError(f"Scan JSON not found: {scan_json}")
-    with open(scan_json, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    with ProgressMonitor("PARETO", f"Loading scan results: {scan_json}"):
+        with open(scan_json, "r", encoding="utf-8") as f:
+            data = json.load(f)
 
     if (c_min_override is None) != (c_max_override is None):
         raise ValueError("Both --c-min and --c-max must be supplied together.")
@@ -218,12 +223,23 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
     if reference.shape != (2,) or not np.all(np.isfinite(reference)):
         raise ValueError("The hypervolume reference point must contain two finite values.")
     per_episode = []
-    for (scenario, episode), records in sorted(groups.items()):
-        episode_result = _episode_metrics(
-            records, bounds, reference, ref_front, hv_min_reference
-        )
-        episode_result.update({"scenario_id": scenario, "episode_id": episode})
-        per_episode.append(episode_result)
+    ordered_groups = sorted(groups.items())
+    with ProgressMonitor(
+        "PARETO",
+        f"Extracting Pareto fronts and metrics for {len(ordered_groups)} scenario/episode groups",
+    ) as monitor:
+        for index, ((scenario, episode), records) in enumerate(ordered_groups, start=1):
+            episode_result = _episode_metrics(
+                records, bounds, reference, ref_front, hv_min_reference
+            )
+            episode_result.update({"scenario_id": scenario, "episode_id": episode})
+            per_episode.append(episode_result)
+            monitor.report(
+                f"Scenario: {scenario} | Episode: {episode}",
+                current=index,
+                total=len(ordered_groups),
+                unit="groups",
+            )
 
     def aggregate(episodes, field, empty_value=0.0):
         eligible = [
@@ -234,37 +250,63 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
         return float(np.mean(eligible)) if eligible else empty_value
 
     scenario_summaries = []
-    for scenario in sorted({episode["scenario_id"] for episode in per_episode}):
-        episodes = [episode for episode in per_episode if episode["scenario_id"] == scenario]
-        included_count = sum(_is_aggregation_eligible(episode) for episode in episodes)
-        scenario_summaries.append({
-            "scenario_id": scenario,
-            "episode_count": len(episodes),
-            "valid_episode_count": sum(episode["status"] == "valid" for episode in episodes),
-            "empty_episode_count": sum(episode["status"] == "empty" for episode in episodes),
-            "failed_episode_count": sum(episode["status"] == "failed" for episode in episodes),
-            "partial_episode_count": sum(episode["status"] == "partial" for episode in episodes),
-            "included_episode_count": included_count,
-            "excluded_episode_count": len(episodes) - included_count,
-            "unverified_legacy_episode_count": sum(
-                not episode["completeness_verified"] for episode in episodes
-            ),
-            "aggregation_coverage": (
-                included_count / len(episodes) if episodes else 0.0
-            ),
-            "hypervolume_macro_average": aggregate(episodes, "hypervolume"),
-            "hv_min_macro_average": aggregate(episodes, "hv_min"),
-        })
+    scenario_ids = sorted({episode["scenario_id"] for episode in per_episode})
+    log_event(
+        "AGGREGATION",
+        f"START | Aggregating {len(per_episode)} episodes across {len(scenario_ids)} scenarios",
+    )
+    with ProgressMonitor(
+        "AGGREGATION",
+        f"Aggregating per-scenario results ({len(scenario_ids)} scenarios)",
+    ) as monitor:
+        for index, scenario in enumerate(scenario_ids, start=1):
+            episodes = [episode for episode in per_episode if episode["scenario_id"] == scenario]
+            included_count = sum(_is_aggregation_eligible(episode) for episode in episodes)
+            scenario_summaries.append({
+                "scenario_id": scenario,
+                "episode_count": len(episodes),
+                "valid_episode_count": sum(episode["status"] == "valid" for episode in episodes),
+                "empty_episode_count": sum(episode["status"] == "empty" for episode in episodes),
+                "failed_episode_count": sum(episode["status"] == "failed" for episode in episodes),
+                "partial_episode_count": sum(episode["status"] == "partial" for episode in episodes),
+                "included_episode_count": included_count,
+                "excluded_episode_count": len(episodes) - included_count,
+                "unverified_legacy_episode_count": sum(
+                    not episode["completeness_verified"] for episode in episodes
+                ),
+                "aggregation_coverage": (
+                    included_count / len(episodes) if episodes else 0.0
+                ),
+                "hypervolume_macro_average": aggregate(episodes, "hypervolume"),
+                "hv_min_macro_average": aggregate(episodes, "hv_min"),
+            })
+            monitor.report(
+                f"Scenario: {scenario}",
+                current=index,
+                total=len(scenario_ids),
+                unit="scenarios",
+            )
 
     union_front = []
-    for episode in per_episode:
-        if not _is_aggregation_eligible(episode):
-            continue
-        union_front.extend(
-            (point["acc_ratio"], -point["normalized_cost"])
-            for point in episode["pareto_front"]
-        )
-    union_front = pareto_front(union_front) if union_front else []
+    with ProgressMonitor(
+        "PARETO",
+        f"Combining eligible episode fronts ({len(per_episode)} episodes)",
+    ) as monitor:
+        for index, episode in enumerate(per_episode, start=1):
+            if _is_aggregation_eligible(episode):
+                union_front.extend(
+                    (point["acc_ratio"], -point["normalized_cost"])
+                    for point in episode["pareto_front"]
+                )
+            monitor.report(
+                f"Episode: {episode['episode_id']}",
+                current=index,
+                total=len(per_episode),
+                unit="episodes",
+            )
+    if union_front:
+        with ProgressMonitor("PARETO", f"Extracting union front from {len(union_front)} points"):
+            union_front = pareto_front(union_front)
     reference_pairs = set(bounds.values())
     all_scenarios = {episode["scenario_id"] for episode in per_episode}
     has_shared_bounds = len(reference_pairs) == 1 and set(bounds) == all_scenarios
@@ -333,10 +375,21 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
         base_groups = {}
         for record in base_data:
             base_groups.setdefault(_record_group(record), []).append(record)
-        base_episode_metrics = {
-            key: _episode_metrics(records, base_bounds, reference, None, hv_min_reference)
-            for key, records in base_groups.items()
-        }
+        base_episode_metrics = {}
+        with ProgressMonitor(
+            "AGGREGATION",
+            f"Computing baseline metrics for {len(base_groups)} episode groups",
+        ) as monitor:
+            for index, (key, records) in enumerate(base_groups.items(), start=1):
+                base_episode_metrics[key] = _episode_metrics(
+                    records, base_bounds, reference, None, hv_min_reference
+                )
+                monitor.report(
+                    f"Scenario: {key[0]} | Episode: {key[1]}",
+                    current=index,
+                    total=len(base_groups),
+                    unit="groups",
+                )
         coverage_ab = []
         coverage_ba = []
         paired_current_hv = []
@@ -394,8 +447,12 @@ def compute_hv(scan_json: str, out: str, eps: float = 1e-2,
     ensure_parent(out)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
-    print(
-        f"HV={metrics['hypervolume']:.6f} ref={reference.tolist()} "
-        f"episodes={len(per_episode)} saved→{out}"
+    log_event(
+        "PARETO",
+        f"COMPLETE | Hypervolume={metrics['hypervolume']:.6f} | "
+        f"R2={metrics['r2']} | IGD+={metrics['igd_plus']} | "
+        f"Episodes={len(per_episode)} | Pareto points={len(union_front)} | "
+        f"Reference={reference.tolist()} | Duration: "
+        f"{format_elapsed(time.perf_counter() - operation_started)} | Results: {out}",
     )
     return metrics
