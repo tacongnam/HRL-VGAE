@@ -16,8 +16,13 @@ class LLReplayBuffer:
     def __init__(self, capacity: int):
         self.buf = deque(maxlen=capacity)
 
-    def push(self, state_tuple, next_state_tuple, reward_vec, done: float):
-        self.buf.append((state_tuple, next_state_tuple, reward_vec.copy(), done))
+    def push(
+        self, state_tuple, next_state_tuple, reward_vec, done: float,
+        *, state_ref=None, next_state_ref=None,
+    ):
+        self.buf.append(
+            (state_tuple, next_state_tuple, reward_vec.copy(), done, state_ref, next_state_ref)
+        )
 
     def sample(self, batch_size: int):
         return random.sample(self.buf, batch_size)
@@ -95,18 +100,15 @@ class LLAgent:
 
         if random.random() < self.epsilon:
             if G is not None and current_source is not None and k_hop > 0:
-                try:
-                    khop_cache = G.graph.setdefault("_khop_cache", {})
-                    key = (k_hop, current_source)
-                    khop_set = khop_cache.get(key)
-                    if khop_set is None:
-                        khop_set = set(nx.single_source_shortest_path_length(G, current_source, cutoff=k_hop))
-                        khop_cache[key] = khop_set
-                    candidates = [n for n in valid_nodes if n in khop_set]
-                    if candidates:
-                        return int(random.choice(candidates))
-                except Exception:
-                    pass
+                khop_cache = G.graph.setdefault("_khop_cache", {})
+                key = (k_hop, current_source)
+                khop_set = khop_cache.get(key)
+                if khop_set is None:
+                    khop_set = set(nx.single_source_shortest_path_length(G, current_source, cutoff=k_hop))
+                    khop_cache[key] = khop_set
+                candidates = [n for n in valid_nodes if n in khop_set]
+                if candidates:
+                    return int(random.choice(candidates))
             return int(random.choice(valid_nodes))
 
         k = len(valid_nodes)
@@ -129,16 +131,86 @@ class LLAgent:
         chosen = int(valid_nodes[best_local])
         return int(chosen)
 
-    def store_transition(self, state_tuple, next_state_tuple, reward_vec: np.ndarray, done: float):
-        self.buffer.push(state_tuple, next_state_tuple, reward_vec, done)
+    def store_transition(
+        self, state_tuple, next_state_tuple, reward_vec: np.ndarray, done: float,
+        *, state_ref=None, next_state_ref=None,
+    ):
+        self.buffer.push(
+            state_tuple, next_state_tuple, reward_vec, done,
+            state_ref=state_ref, next_state_ref=next_state_ref,
+        )
 
-    def train_step(self, pareto_w: torch.Tensor | None = None) -> float | None:
+    def train_step(self, pareto_w: torch.Tensor | None = None, refresh_fn=None) -> float | None:
         min_buf = min(self.cfg.qnet.batch_size, self.cfg.qnet.ll_buffer_size // 10)
         if len(self.buffer) < min_buf:
             return None
 
         batch = self.buffer.sample(self.cfg.qnet.batch_size)
-        states, next_states, reward_vecs, dones = zip(*batch)
+        states, next_states, reward_vecs, dones = zip(*[item[:4] for item in batch])
+        state_refs = [item[4] if len(item) > 4 else None for item in batch]
+        next_refs = [item[5] if len(item) > 5 else None for item in batch]
+        if refresh_fn is not None:
+            if any(
+                state_ref is None or state_ref.get("graph") is None
+                for state_ref in state_refs
+            ):
+                raise ValueError(
+                    "Replay transition lacks raw graph observations required for VGAE refresh."
+                )
+            if any(
+                next_state is not None
+                and (next_ref is None or next_ref.get("graph") is None)
+                for next_state, next_ref in zip(next_states, next_refs)
+            ):
+                raise ValueError(
+                    "Replay next-state lacks raw graph observations required for VGAE refresh."
+                )
+            contexts = [
+                ref["graph"]
+                for state_ref, next_ref in zip(state_refs, next_refs)
+                for ref in (state_ref, next_ref)
+                if ref is not None
+            ]
+            refreshed = refresh_fn(contexts)
+            refreshed_states = []
+            refreshed_next_states = []
+            for state, state_ref in zip(states, state_refs):
+                graph_key = (state_ref["graph"][0].cache_id, state_ref["graph"][1])
+                z_nodes, z_global = refreshed[graph_key]
+                state = list(state)
+                state[0] = z_global
+                state[1] = z_nodes[state_ref["source"]]
+                state[2] = z_nodes[state_ref["candidate"]]
+                state[4] = torch.cat(
+                    (
+                        z_nodes[state_ref["sfc_source"]],
+                        z_nodes[state_ref["sfc_dest"]],
+                        state_ref["scalars"],
+                    ),
+                    dim=-1,
+                )
+                refreshed_states.append(tuple(state))
+            for next_state, next_ref in zip(next_states, next_refs):
+                if next_state is None or next_ref is None:
+                    refreshed_next_states.append(next_state)
+                    continue
+                graph_key = (next_ref["graph"][0].cache_id, next_ref["graph"][1])
+                z_nodes, z_global = refreshed[graph_key]
+                next_state = list(next_state)
+                next_state[0] = z_global
+                next_state[1] = z_nodes[next_ref["source"]]
+                next_state[2] = z_nodes
+                next_state[4] = torch.cat(
+                    (
+                        z_nodes[next_ref["sfc_source"]],
+                        z_nodes[next_ref["sfc_dest"]],
+                        next_ref["scalars"],
+                    ),
+                    dim=-1,
+                )
+                refreshed_next_states.append(tuple(next_state))
+            states = tuple(refreshed_states)
+            next_states = tuple(refreshed_next_states)
 
         zg_l, zp_l, zc_l, vf_l, sf_l, pw_l = zip(*states)
         self.q_net.train()
@@ -176,6 +248,7 @@ class LLAgent:
                     cursor += k
 
         all_cand_np = None
+        online_cand_np = None
         if eval_zg:
             batched_zg = torch.cat(eval_zg, dim=0).to(self.device)
             batched_zp = torch.cat(eval_zp, dim=0).to(self.device)
@@ -184,6 +257,13 @@ class LLAgent:
             batched_sf = torch.cat(eval_sf, dim=0).to(self.device)
             batched_pw = torch.cat(eval_pw, dim=0).to(self.device)
             with torch.inference_mode():
+                online_cand_np = (
+                    self.q_net(
+                        batched_zg, batched_zp, batched_zv, batched_vf, batched_sf, batched_pw
+                    )
+                    .cpu()
+                    .numpy()
+                )
                 all_cand_np = (
                     self.target_net(
                         batched_zg, batched_zp, batched_zv, batched_vf, batched_sf, batched_pw
@@ -201,8 +281,9 @@ class LLAgent:
                 target_q_vecs.append(r_vec.astype(np.float32))
             else:
                 cand_np = all_cand_np[st:ed]
+                online_cand = online_cand_np[st:ed]
                 npw = ns[6].detach().cpu().numpy()
-                cand_scores = self._scalarize_q(cand_np, npw)
+                cand_scores = self._scalarize_q(online_cand, npw)
                 best_next = int(np.argmax(cand_scores))
                 target_q_vecs.append((r_vec + self.cfg.qnet.gamma * cand_np[best_next]).astype(np.float32))
 

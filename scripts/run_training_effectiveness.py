@@ -1,4 +1,5 @@
 import argparse
+import copy
 import csv
 import json
 import os
@@ -44,7 +45,7 @@ def _make_models(cfg: Config, device: torch.device, freeze_vgae: bool = False, f
 
 def _eval_once(cfg: Config, vgae, hl, ll, device: torch.device, eval_seed: int = 999) -> Dict[str, float]:
     set_seeds(eval_seed)
-    env = NFVEnvironment(cfg)
+    env = NFVEnvironment(cfg, seed=eval_seed)
     env.reset()
     sc = ParetoScalarizer(cfg)
     hl_eps, ll_eps = hl.epsilon, ll.epsilon
@@ -55,8 +56,8 @@ def _eval_once(cfg: Config, vgae, hl, ll, device: torch.device, eval_seed: int =
     dt = time.perf_counter() - t0
     hl.epsilon, ll.epsilon = hl_eps, ll_eps
     return {
-        "acc_ratio": float(res.get("acc_ratio", 0.0)),
-        "deploy_cost": float(res.get("deploy_cost", 0.0)),
+        "acc_ratio": float(res["acceptance_ratio"]),
+        "deploy_cost": float(res["total_deploy_cost"]),
         "eval_time_s": dt,
     }
 
@@ -134,16 +135,18 @@ def run_exp3_budget(cfg: Config, device: torch.device, out_dir: Path, budgets: L
 def run_exp5_multiseed(cfg: Config, device: torch.device, out_dir: Path, seeds: List[int], epochs: int = 10):
     per_run = []
     for s in seeds:
+        cfg_run = copy.deepcopy(cfg)
+        cfg_run.train.seed = int(s)
         set_seeds(s)
-        vgae, hl, ll, vgae_opt = _make_models(cfg, device)
-        sc = ParetoScalarizer(cfg)
-        env = NFVEnvironment(cfg)
+        vgae, hl, ll, vgae_opt = _make_models(cfg_run, device)
+        sc = ParetoScalarizer(cfg_run)
+        env = NFVEnvironment(cfg_run, seed=s)
         t0 = time.perf_counter()
         for e in range(epochs):
             env.reset()
-            run_episode(env, vgae, hl, ll, vgae_opt, sc, cfg, device, train=True)
+            run_episode(env, vgae, hl, ll, vgae_opt, sc, cfg_run, device, train=True)
         train_time = time.perf_counter() - t0
-        ev = _eval_once(cfg, vgae, hl, ll, device, eval_seed=9000 + s)
+        ev = _eval_once(cfg_run, vgae, hl, ll, device, eval_seed=9000 + s)
         per_run.append({"seed": s, "train_time_s": train_time, **ev})
     _write_csv(out_dir / "exp5_multiseed_runs.csv", per_run)
 

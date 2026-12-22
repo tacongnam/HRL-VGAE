@@ -6,6 +6,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import numpy as np
 
 from config import ParetoConfig
+from utils.deploy_cost import normalize_cost
 
 
 def _sigmoid(x: float) -> float:
@@ -32,6 +33,17 @@ class ControllerUpdateRecord:
     new_w_acc: float
     new_w_cost: float
     mode: str
+    status: str = "skipped"
+    reason: str = ""
+    ar_history_size: int = 0
+    cost_history_size: int = 0
+    required_history_size: int = 0
+    prev_theta: float = 0.0
+    new_theta: float = 0.0
+    delta_w_acc: float = 0.0
+    normalized_cost: Optional[float] = None
+    cost_reference_min: Optional[float] = None
+    cost_reference_max: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -46,10 +58,9 @@ class AdaptivePreferenceController:
       - 'operational_feedback': normalized AR & cost-budget feedback with deadband.
       - 'ar_only': legacy AR-only adaptation rule (for Adaptive-Old ablation).
       - 'fixed': keeps weight constant.
-      - 'random_continuous': continuous random perturbation without feedback.
     """
 
-    VALID_MODES = ("adaptive", "operational_feedback", "ar_only", "fixed", "random_continuous")
+    VALID_MODES = ("adaptive", "operational_feedback", "ar_only", "fixed")
 
     def __init__(
         self,
@@ -59,6 +70,8 @@ class AdaptivePreferenceController:
         validate_targets: bool = True,
     ):
         self.cfg = pareto_cfg or ParetoConfig()
+        if self.cfg.controller_mode == "target_feedback":
+            self.cfg.controller_mode = "operational_feedback"
         if self.cfg.controller_mode not in self.VALID_MODES:
             raise ValueError(
                 f"Invalid controller_mode={self.cfg.controller_mode!r}; "
@@ -101,6 +114,8 @@ class AdaptivePreferenceController:
         self.eta = float(getattr(self.cfg, "eta", 0.2))
         self.delta_a = float(getattr(self.cfg, "delta_a", 1e-3))
         self.delta_c = float(getattr(self.cfg, "delta_c", 1e-3))
+        self.theta_limit = float(getattr(self.cfg, "theta_limit", 2.0))
+        self.max_weight_step = float(getattr(self.cfg, "max_weight_step", 0.25))
 
         self.theta: float = 0.0
         self.ema_d_a: float = 0.0
@@ -108,6 +123,28 @@ class AdaptivePreferenceController:
         self._ema_initialized: bool = False
         self.ar_history: Deque[float] = deque(maxlen=max(1, self.window_n))
         self.cost_history: Deque[float] = deque(maxlen=max(1, self.window_n))
+        self.cost_reference_min: Optional[float] = None
+        self.cost_reference_max: Optional[float] = None
+        self.cost_normalization_version = 1
+
+    def set_cost_reference_bounds(self, reference_min: float, reference_max: float) -> None:
+        reference_min = float(reference_min)
+        reference_max = float(reference_max)
+        if not (math.isfinite(reference_min) and math.isfinite(reference_max)):
+            raise ValueError("Cost reference bounds must be finite.")
+        if reference_max < reference_min:
+            raise ValueError("cost_reference_max must be >= cost_reference_min.")
+        if self.cost_normalization_version == 0:
+            self.cost_history = deque(
+                (
+                    normalize_cost(value, reference_min, reference_max)
+                    for value in self.cost_history
+                ),
+                maxlen=max(1, self.window_n),
+            )
+        self.cost_reference_min = reference_min
+        self.cost_reference_max = reference_max
+        self.cost_normalization_version = 1
 
     def validate_operational_targets(self) -> None:
         missing = []
@@ -121,7 +158,7 @@ class AdaptivePreferenceController:
                 f"configuration parameters: {', '.join(missing)}. "
                 "Supply --target-ar and --cost-budget (or set cfg.pareto.target_ar / "
                 "cfg.pareto.cost_budget), or select an alternative controller_mode "
-                "('adaptive', 'ar_only', 'fixed', 'random_continuous')."
+                "('adaptive', 'ar_only', 'fixed')."
             )
         if not (0.0 <= float(self.target_ar) <= 1.0):
             raise ValueError(f"target_ar must be in [0, 1], got {self.target_ar}")
@@ -187,28 +224,56 @@ class AdaptivePreferenceController:
         accepted: int,
         total_cost: float,
         cost_per_accepted: Optional[float] = None,
+        cost_reference_bounds: Optional[Tuple[float, float]] = None,
     ) -> Tuple[float, float]:
+        if cost_reference_bounds is not None:
+            self.set_cost_reference_bounds(*cost_reference_bounds)
         prev_w_acc = self.w_acc
         prev_w_cost = self.w_cost
+        prev_theta = self.theta
         self.step_count += 1
+
+        ar = float(ar)
+        if not math.isfinite(ar):
+            ar = 0.0
+        ar = float(np.clip(ar, 0.0, 1.0))
+        accepted = max(0, int(accepted))
+        total_cost = float(total_cost)
+        if not math.isfinite(total_cost):
+            total_cost = 0.0
+        total_cost = max(0.0, total_cost)
 
         if cost_per_accepted is None:
             cost_per_accepted_val: Optional[float] = (total_cost / accepted) if accepted > 0 else None
         else:
             cost_per_accepted_val = float(cost_per_accepted) if accepted > 0 else None
+        if cost_per_accepted_val is not None:
+            if not math.isfinite(cost_per_accepted_val):
+                cost_per_accepted_val = None
+            else:
+                cost_per_accepted_val = max(0.0, cost_per_accepted_val)
+        normalized_cost_val = None
+        if cost_per_accepted_val is not None:
+            if self.cost_reference_min is None or self.cost_reference_max is None:
+                if self.mode == "adaptive":
+                    raise ValueError("Adaptive updates require fixed scenario cost reference bounds.")
+            else:
+                normalized_cost_val = normalize_cost(
+                    cost_per_accepted_val,
+                    self.cost_reference_min,
+                    self.cost_reference_max,
+                )
 
         e_ar = 0.0
         e_c = 0.0
         g = 0.0
         new_w_acc = prev_w_acc
+        status = "skipped"
+        reason = "no_effective_change"
 
         if self.mode == "fixed":
             direction = "fixed_hold"
-        elif self.mode == "random_continuous":
-            delta = self._rng.uniform(-self.alpha_w, self.alpha_w)
-            g = delta / max(self.eps, self.alpha_w)
-            new_w_acc = float(np.clip(prev_w_acc + delta, self.w_min, self.w_max))
-            direction = "random_up" if new_w_acc > prev_w_acc else ("random_down" if new_w_acc < prev_w_acc else "clamped")
+            reason = "fixed_mode"
         elif self.mode == "ar_only":
             target_ar = 0.9 if self.target_ar is None else float(self.target_ar)
             e_ar = target_ar - float(ar)
@@ -246,26 +311,28 @@ class AdaptivePreferenceController:
         elif self.mode == "adaptive":
             if math.isfinite(ar):
                 self.ar_history.append(float(ar))
-            if accepted > 0 and cost_per_accepted_val is not None and math.isfinite(cost_per_accepted_val):
-                self.cost_history.append(float(cost_per_accepted_val))
+            if accepted > 0 and normalized_cost_val is not None:
+                self.cost_history.append(float(normalized_cost_val))
 
-            if (
-                self.step_count <= self.warmup
-                or len(self.ar_history) < self.window_n
-                or len(self.cost_history) < self.window_n
-            ):
+            if self.step_count <= self.warmup:
                 direction = "adaptive_warmup"
+                reason = "adaptive_warmup"
+            elif len(self.ar_history) < self.window_n:
+                direction = "adaptive_warmup"
+                reason = "insufficient_ar_history"
+            elif len(self.cost_history) < self.window_n:
+                direction = "adaptive_warmup"
+                reason = "insufficient_cost_history"
             else:
                 ar_min, ar_max = min(self.ar_history), max(self.ar_history)
-                c_min, c_max = min(self.cost_history), max(self.cost_history)
 
                 if ar_max - ar_min > self.delta_a:
                     d_a = (ar_max - float(ar)) / max(ar_max - ar_min, self.delta_a)
                 else:
                     d_a = 0.0
 
-                if accepted > 0 and cost_per_accepted_val is not None and (c_max - c_min > self.delta_c):
-                    d_c = (cost_per_accepted_val - c_min) / max(c_max - c_min, self.delta_c)
+                if accepted > 0 and normalized_cost_val is not None:
+                    d_c = normalized_cost_val
                 else:
                     d_c = 0.0
 
@@ -281,8 +348,16 @@ class AdaptivePreferenceController:
 
                 g = self.ema_d_a - self.ema_d_c
                 self.theta = (1.0 - self.kappa) * self.theta + self.eta * g
+                self.theta = float(np.clip(self.theta, -self.theta_limit, self.theta_limit))
                 raw_new = self.w_min + (self.w_max - self.w_min) * _sigmoid(self.theta)
-                new_w_acc = float(np.clip(raw_new, self.w_min, self.w_max))
+                raw_new = float(np.clip(raw_new, self.w_min, self.w_max))
+                step_limit = max(0.0, self.max_weight_step)
+                new_w_acc = float(np.clip(
+                    raw_new,
+                    prev_w_acc - step_limit,
+                    prev_w_acc + step_limit,
+                ))
+                new_w_acc = float(np.clip(new_w_acc, self.w_min, self.w_max))
 
                 if new_w_acc > prev_w_acc + 1e-12:
                     direction = "increase_acc"
@@ -295,6 +370,12 @@ class AdaptivePreferenceController:
 
         self.w_acc = new_w_acc
         self.w_cost = 1.0 - new_w_acc
+        if self.theta != prev_theta or self.w_acc != prev_w_acc or self.w_cost != prev_w_cost:
+            status = "updated"
+            if self.mode == "adaptive":
+                reason = "regret_signal"
+        elif self.mode == "adaptive" and reason == "no_effective_change":
+            reason = "zero_regret_signal" if abs(g) <= 1e-12 else "no_effective_change"
 
         rec = ControllerUpdateRecord(
             step=self.step_count,
@@ -311,6 +392,17 @@ class AdaptivePreferenceController:
             new_w_acc=float(self.w_acc),
             new_w_cost=float(self.w_cost),
             mode=self.mode,
+            status=status,
+            reason=reason,
+            ar_history_size=len(self.ar_history),
+            cost_history_size=len(self.cost_history),
+            required_history_size=self.window_n if self.mode == "adaptive" else 0,
+            prev_theta=float(prev_theta),
+            new_theta=float(self.theta),
+            delta_w_acc=float(self.w_acc - prev_w_acc),
+            normalized_cost=normalized_cost_val,
+            cost_reference_min=self.cost_reference_min,
+            cost_reference_max=self.cost_reference_max,
         )
         self.history.append(rec)
         return self.weights
@@ -339,12 +431,17 @@ class AdaptivePreferenceController:
             "eta": float(self.eta),
             "delta_a": float(self.delta_a),
             "delta_c": float(self.delta_c),
+            "theta_limit": float(self.theta_limit),
+            "max_weight_step": float(self.max_weight_step),
             "theta": float(self.theta),
             "ema_d_a": float(self.ema_d_a),
             "ema_d_c": float(self.ema_d_c),
             "ema_initialized": bool(self._ema_initialized),
             "ar_history": list(self.ar_history),
             "cost_history": list(self.cost_history),
+            "cost_reference_min": self.cost_reference_min,
+            "cost_reference_max": self.cost_reference_max,
+            "cost_normalization_version": int(self.cost_normalization_version),
             "rng_state": self._rng.getstate(),
             "history": [r.to_dict() for r in self.history],
         }
@@ -355,6 +452,8 @@ class AdaptivePreferenceController:
         *,
         override_mode: Optional[str] = None,
     ) -> None:
+        if override_mode == "target_feedback":
+            override_mode = "operational_feedback"
         self.mode = override_mode if override_mode is not None else state.get("mode", self.mode)
         self.w_min = float(state.get("w_min", self.w_min))
         self.w_max = float(state.get("w_max", self.w_max))
@@ -377,12 +476,17 @@ class AdaptivePreferenceController:
         self.eta = float(state.get("eta", self.eta))
         self.delta_a = float(state.get("delta_a", self.delta_a))
         self.delta_c = float(state.get("delta_c", self.delta_c))
+        self.theta_limit = float(state.get("theta_limit", self.theta_limit))
+        self.max_weight_step = float(state.get("max_weight_step", self.max_weight_step))
         self.theta = float(state.get("theta", self.theta))
         self.ema_d_a = float(state.get("ema_d_a", self.ema_d_a))
         self.ema_d_c = float(state.get("ema_d_c", self.ema_d_c))
         self._ema_initialized = bool(state.get("ema_initialized", self._ema_initialized))
         self.ar_history = deque(state.get("ar_history", []), maxlen=max(1, self.window_n))
         self.cost_history = deque(state.get("cost_history", []), maxlen=max(1, self.window_n))
+        self.cost_reference_min = state.get("cost_reference_min", self.cost_reference_min)
+        self.cost_reference_max = state.get("cost_reference_max", self.cost_reference_max)
+        self.cost_normalization_version = int(state.get("cost_normalization_version", 0))
         if state.get("rng_state") is not None:
             self._rng.setstate(state["rng_state"])
         if "history" in state:

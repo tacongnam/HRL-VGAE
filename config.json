@@ -1,0 +1,26 @@
+{
+  "experiment": {
+    "topology": "COGENT",
+    "distribution": "Uniform",
+    "difficulty": "Normal",
+    "ablation": "HRL-VGAE"
+  },
+  "paths": {
+    "testcase_dir": "data/testcase",
+    "test_episode_dir": "data/test",
+    "checkpoint_dir": "checkpoints",
+    "results_dir": "results/eval",
+    "logs_dir": "logs",
+    "plots_dir": "plots"
+  },
+  "generation": {
+    "num_test_episodes": 10,
+    "sim_duration": 50,
+    "seed": 42
+  },
+  "evaluation": {
+    "max_episodes": 10,
+    "window_size": 50,
+    "pareto_points": 11
+  }
+}

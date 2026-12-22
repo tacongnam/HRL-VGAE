@@ -23,6 +23,15 @@ def _query_sparse(times: list[float], values: list[float], t: float) -> float:
     return values[idx]
 
 
+def normalize_dataset_version(value) -> str:
+    text = str(value).strip()
+    if text.lower().startswith("v"):
+        text = text[1:]
+    if re.fullmatch(r"\d+", text):
+        return str(int(text))
+    return text
+
+
 def _node_id(name) -> int:
     if isinstance(name, int):
         return name
@@ -87,9 +96,14 @@ def parse_episode(path: str) -> Tuple[nx.Graph, List[SFCRequest], List[Dict], st
         G.add_edge(u, v, bw_total=bw, bw_free=bw, _bw_times=[0.0], _bw_values=[bw], delay=dl)
     requests: List[SFCRequest] = []
     for idx, r in enumerate(R_raw):
-        arrival = int(math.floor(r["T"]))
-        d_max = float(r["d_max"])
-        deadline = arrival + int(math.ceil(d_max))
+        arrival_value = float(r["T"])
+        relative_deadline = float(r["d_max"])
+        if not math.isfinite(arrival_value) or not math.isfinite(relative_deadline):
+            raise ValueError(f"Request {idx} has a non-finite arrival or d_max.")
+        if relative_deadline < 0.0:
+            raise ValueError(f"Request {idx} has a negative relative deadline.")
+        arrival = int(math.floor(arrival_value))
+        deadline = arrival + int(math.ceil(relative_deadline))
         src = _node_id(r["st_r"])
         dst = _node_id(r["d_r"])
         bw = float(r["b_r"])
@@ -164,7 +178,12 @@ def get_node_features_from_graph(G: nx.Graph, d_in: int = 8, t: float = 0.0) -> 
         i, j = node_idx[u], node_idx[v]
         avg_bw_util[i] += util
         avg_bw_util[j] += util
-    avg_bw_util = np.where(degrees > 0, avg_bw_util / degrees, 0.0)
+    avg_bw_util = np.divide(
+        avg_bw_util,
+        degrees,
+        out=np.zeros_like(avg_bw_util),
+        where=degrees > 0,
+    )
     fn_mask = is_fn > 0.5
     proc_max = float(proc_delays[fn_mask].max()) if np.any(fn_mask) else 0.0
     cost_max = float(cost_cpus[fn_mask].max()) if np.any(fn_mask) else 0.0

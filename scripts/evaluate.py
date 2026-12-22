@@ -20,19 +20,22 @@ from config import Config
 from data import discover_episodes, parse_episode
 from env import NFVEnvironment
 from models import MNVGAE
+from experiment_config import (
+    load_experiment_config,
+    resolve_checkpoint,
+    resolve_episode_paths as resolve_config_episode_paths,
+    resolve_output_path,
+    resolve_scenario,
+)
 from utils import (
     ParetoScalarizer,
-    compute_hypervolume,
-    coverage_metric,
-    pareto_front,
+    cost_reference_bounds_for_paths,
 )
-from utils.pareto import (
-    compute_hv_2d_min,
-    compute_igd_plus,
-    compute_r2_indicator,
-    filter_pareto_2d_min,
-    normalize_ar_cost,
+from utils.experiment_metadata import (
+    validate_checkpoint_compatibility,
+    validate_evaluation_split,
 )
+from utils.pareto_metrics import compute_hv
 
 DEFAULT_SEED = 42
 DEFAULT_HV_EPS = 1e-2
@@ -48,6 +51,21 @@ def _resolve_device() -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _restore_preference_for_test_run(
+    scalarizer: ParetoScalarizer,
+    checkpoint_state: dict,
+    trace_id: str,
+    reset_weight: bool = False,
+) -> tuple[float, float]:
+    scalarizer.load_state_dict(checkpoint_state)
+    controller = scalarizer.controller
+    if reset_weight:
+        controller.reset_state(trace_id=trace_id)
+    else:
+        controller.trace_id = trace_id
+    return scalarizer.w_accept, scalarizer.w_cost
+
+
 def _resolve_episode_paths(args) -> list:
     if args.single_episode:
         return [args.single_episode]
@@ -60,101 +78,6 @@ def _resolve_episode_paths(args) -> list:
     if getattr(args, "max_episodes", None) and args.max_episodes > 0:
         paths = paths[: args.max_episodes]
     return paths
-
-
-def _compute_hv(
-    scan_json: str,
-    out: str,
-    eps: float = DEFAULT_HV_EPS,
-    baseline_json: str = "",
-    ref_point: Optional[np.ndarray] = None,
-    ref_front_json: str = "",
-    c_min_override: Optional[float] = None,
-    c_max_override: Optional[float] = None,
-):
-    if not os.path.isfile(scan_json):
-        raise FileNotFoundError(f"Scan JSON not found: {scan_json}")
-    with open(scan_json) as f:
-        data = json.load(f)
-
-    raw = np.array([[r["acc_ratio"], -r["deploy_cost"]] for r in data], dtype=np.float64)
-    if raw.size == 0:
-        pts = np.empty((0, 2), dtype=np.float64)
-    else:
-        if raw.ndim == 1:
-            raw = raw.reshape(1, -1)
-        pts = np.unique(raw, axis=0)
-
-    front_pts = pareto_front([tuple(p) for p in pts]) if len(pts) else []
-    costs = [float(r["deploy_cost"]) for r in data] if data else [0.0]
-    c_min = float(min(costs)) if c_min_override is None else float(c_min_override)
-    c_max = float(max(costs)) if c_max_override is None else float(c_max_override)
-    if abs(c_max - c_min) < 1e-12:
-        c_max = c_min + 1.0
-
-    min_pts = (
-        np.array(
-            [normalize_ar_cost(float(r["acc_ratio"]), float(r["deploy_cost"]), c_min, c_max) for r in data],
-            dtype=np.float64,
-        )
-        if data
-        else np.empty((0, 2))
-    )
-    front_min = filter_pareto_2d_min(min_pts)
-    hv_min = compute_hv_2d_min(front_min, np.array([1.1, 1.1]))
-    r2_val = compute_r2_indicator(front_min, num_weights=101, ideal_point=np.array([0.0, 0.0]))
-
-    igd_plus_val: Optional[float] = None
-    if ref_front_json and os.path.exists(ref_front_json):
-        with open(ref_front_json) as rf_f:
-            rf_data = json.load(rf_f)
-        rf_pts = rf_data if isinstance(rf_data, list) else rf_data.get("pareto_front_min", [])
-        if rf_pts:
-            rf_arr = np.array([[float(p[0]), float(p[1])] for p in rf_pts], dtype=np.float64)
-            igd_plus_val = compute_igd_plus(front_min, rf_arr)
-
-    if len(pts) == 0:
-        ref = np.array([-eps, -eps], dtype=np.float64) if ref_point is None else np.asarray(ref_point, dtype=np.float64)
-        hv = 0.0
-    else:
-        ref = np.asarray(ref_point, dtype=np.float64) if ref_point is not None else np.array([pts[:, 0].min() - eps, pts[:, 1].min() - eps])
-        hv = compute_hypervolume(np.array(front_pts, dtype=np.float64), ref) if front_pts else 0.0
-
-    front_arr = np.array(front_pts, dtype=np.float64) if front_pts else np.empty((0, 2))
-    metrics_dict = {
-        "hypervolume": float(hv),
-        "hv_min": float(hv_min),
-        "r2": float(r2_val),
-        "igd_plus": float(igd_plus_val) if igd_plus_val is not None else None,
-        "ref_front_used": bool(igd_plus_val is not None),
-        "empty_front": len(front_pts) == 0,
-        "c_min": float(c_min),
-        "c_max": float(c_max),
-        "ref_point_min": [1.1, 1.1],
-        "reference_point": {"acc_ratio": float(ref[0]), "neg_deploy_cost": float(ref[1])},
-        "pareto_front": [{"acc_ratio": float(p[0]), "deploy_cost": float(-p[1])} for p in front_pts],
-        "pareto_front_min": front_min.tolist(),
-        "all_points": data,
-    }
-
-    if baseline_json and os.path.exists(baseline_json):
-        with open(baseline_json) as f:
-            base_data = json.load(f)
-        base_raw = np.array([[r["acc_ratio"], -r["deploy_cost"]] for r in base_data], dtype=np.float64)
-        base_pts = np.unique(base_raw.reshape(-1, 2), axis=0) if base_raw.size else np.empty((0, 2), dtype=np.float64)
-        base_front_list = pareto_front([tuple(p) for p in base_pts]) if len(base_pts) else []
-        base_front = np.array(base_front_list, dtype=np.float64) if base_front_list else np.empty((0, 2), dtype=np.float64)
-        c_ab = coverage_metric(front_arr, base_front, maximize=True)
-        c_ba = coverage_metric(base_front, front_arr, maximize=True)
-        metrics_dict["coverage_ab"] = float(c_ab)
-        metrics_dict["coverage_ba"] = float(c_ba)
-        metrics_dict["coverage"] = float(c_ab)
-
-    _ensure_parent(out)
-    with open(out, "w") as f:
-        json.dump(metrics_dict, f, indent=2)
-    print(f"HV={hv:.6f} ref={ref.tolist()}  front_size={len(front_pts)}  saved→{out}")
-
 
 def _freeze_module(mod: torch.nn.Module):
     mod.eval()
@@ -169,8 +92,21 @@ def _load_checkpoint(
     *,
     reset_weight: bool = False,
     override_mode: Optional[str] = None,
+    expected_ablation: Optional[str] = None,
+    evaluation_paths: Optional[list[str]] = None,
+    evaluation_role: str = "test",
+    allow_legacy_metadata: bool = False,
 ):
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+    ckpt_ablation = ckpt.get("ablation_mode")
+    expected_ablation = (
+        cfg.train.ablation_mode if expected_ablation is None else expected_ablation
+    )
+    if ckpt_ablation and ckpt_ablation != expected_ablation:
+        raise ValueError(
+            f"Incompatible checkpoint {checkpoint}: "
+            f"ablation_mode={ckpt_ablation} != expected={expected_ablation}"
+        )
     arch = ckpt.get("arch_cfg")
     if arch:
         mismatches = [
@@ -178,15 +114,31 @@ def _load_checkpoint(
             for k, v in [
                 ("d_in", cfg.vgae.d_in),
                 ("d_latent", cfg.vgae.d_latent),
+                ("temporal", cfg.vgae.temporal),
                 ("d_sfc", cfg.qnet.d_sfc),
                 ("d_vnf", cfg.qnet.d_vnf),
                 ("d_hl_input", cfg.d_hl_input),
                 ("d_ll_input", cfg.d_ll_input),
+                ("encoder_type", cfg.vgae.encoder_type),
             ]
             if k in arch and arch[k] != v
         ]
         if mismatches:
             raise ValueError(f"Incompatible checkpoint {checkpoint}: {', '.join(mismatches)}")
+    experiment_metadata = ckpt.get("experiment_metadata")
+    metadata_verified = validate_checkpoint_compatibility(
+        experiment_metadata, cfg, allow_legacy=allow_legacy_metadata
+    )
+    if evaluation_paths is not None:
+        if metadata_verified:
+            validate_evaluation_split(
+                evaluation_paths, experiment_metadata, role=evaluation_role
+            )
+        elif allow_legacy_metadata:
+            print(
+                f"[WARN] Legacy checkpoint {checkpoint}: evaluation split is unverified.",
+                flush=True,
+            )
 
     vgae = MNVGAE(cfg).to(device)
     vgae_state = ckpt["vgae"]
@@ -199,12 +151,7 @@ def _load_checkpoint(
 
     scalarizer = ParetoScalarizer(cfg)
     if "scalarizer_state" in ckpt:
-        try:
-            scalarizer.controller.load_state_dict(ckpt["scalarizer_state"], override_mode=override_mode)
-        except TypeError:
-            scalarizer.load_state_dict(ckpt["scalarizer_state"])
-            if override_mode is not None:
-                scalarizer.controller.mode = override_mode
+        scalarizer.load_state_dict(ckpt["scalarizer_state"], override_mode=override_mode)
     else:
         scalarizer.w_accept = float(ckpt.get("w_accept", 0.5))
         scalarizer.w_cost = float(ckpt.get("w_cost", 0.5))
@@ -251,6 +198,10 @@ def _apply_eval_cfg(args, cfg: Config):
         cfg.pareto.chebyshev_rho = float(args.chebyshev_rho)
     if getattr(args, "controller_mode", None) is not None:
         cfg.pareto.controller_mode = args.controller_mode
+    if getattr(args, "target_ar", None) is not None:
+        cfg.pareto.target_ar = float(args.target_ar)
+    if getattr(args, "cost_budget", None) is not None:
+        cfg.pareto.cost_budget = float(args.cost_budget)
     cfg.inference.online_adaptation = bool(getattr(args, "online_adaptation", False))
     cfg.inference.window_size = int(getattr(args, "window_size", 50))
     cfg.inference.reset_weight = bool(getattr(args, "reset_weight", False))
@@ -263,38 +214,42 @@ def _eval_ar_cost(args):
     _apply_eval_cfg(args, cfg)
     device = _resolve_device()
     override_mode = getattr(args, "controller_mode", None)
+    paths = _resolve_episode_paths(args)
     vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
         args.checkpoint,
         cfg,
         device,
         reset_weight=cfg.inference.reset_weight,
         override_mode=override_mode,
+        evaluation_paths=paths,
+        allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
     )
 
-    loaded_w_acc = float(scalarizer.w_accept)
-    loaded_w_cost = float(scalarizer.w_cost)
+    checkpoint_w_acc = float(scalarizer.w_accept)
+    checkpoint_w_cost = float(scalarizer.w_cost)
+    checkpoint_preference_state = scalarizer.state_dict()
     print(
         f"[run] checkpoint={args.checkpoint} | mode={scalarizer.controller.mode} | "
-        f"initial_weight=({loaded_w_acc:.4f}, {loaded_w_cost:.4f}) | "
+        f"checkpoint_weight=({checkpoint_w_acc:.4f}, {checkpoint_w_cost:.4f}) | "
+        "episode_start=checkpoint_preference_state | "
         f"reset_weight={cfg.inference.reset_weight} | "
         f"online_adaptation={cfg.inference.online_adaptation} (window={cfg.inference.window_size})",
         flush=True,
     )
 
-    paths = _resolve_episode_paths(args)
+    cost_bounds = cost_reference_bounds_for_paths(paths, cfg)
     if not paths:
         print(f"[run] WARNING: no episodes found under data-dir={args.data_dir}")
 
     results = []
     with torch.no_grad():
         for path in paths:
-            if cfg.inference.online_adaptation and scalarizer.controller.mode == "adaptive":
-                if hasattr(scalarizer.controller, "reset_state"):
-                    scalarizer.controller.reset_state()
-                else:
-                    scalarizer.controller.reset_to_initial()
-            else:
-                scalarizer.controller.set_weight(loaded_w_acc)
+            run_initial_w_acc, run_initial_w_cost = _restore_preference_for_test_run(
+                scalarizer,
+                checkpoint_preference_state,
+                trace_id=os.path.basename(path),
+                reset_weight=cfg.inference.reset_weight,
+            )
 
             random.seed(DEFAULT_SEED)
             hl_agent._tie_rng = random.Random(DEFAULT_SEED)
@@ -309,6 +264,7 @@ def _eval_ar_cost(args):
                 fixed_weight=None,
                 online_adaptation=cfg.inference.online_adaptation,
                 adaptation_window_size=cfg.inference.window_size,
+                cost_reference_bounds=cost_bounds[str(Path(path).resolve())],
             )
             exec_time = time.perf_counter() - t0
             accepted = int(stats.get("accepted", 0))
@@ -319,16 +275,22 @@ def _eval_ar_cost(args):
             entry = {
                 "checkpoint": args.checkpoint,
                 "controller_mode": scalarizer.controller.mode,
-                "initial_w_accept": loaded_w_acc,
-                "initial_w_cost": loaded_w_cost,
-                "final_w_accept": float(stats.get("post_w_accept", loaded_w_acc)),
-                "final_w_cost": float(stats.get("post_w_cost", loaded_w_cost)),
+                "initial_w_accept": run_initial_w_acc,
+                "initial_w_cost": run_initial_w_cost,
+                "final_w_accept": float(stats.get("post_w_accept", run_initial_w_acc)),
+                "final_w_cost": float(stats.get("post_w_cost", run_initial_w_cost)),
                 "online_adaptation": cfg.inference.online_adaptation,
                 "window_size": cfg.inference.window_size,
                 "window_logs": stats.get("window_logs", []),
                 "acc_ratio": float(stats["acceptance_ratio"]),
                 "deploy_cost": deploy_cost,
                 "avg_cost_per_accepted": avg_cost_per_accepted,
+                "cost_per_accepted": (
+                    avg_cost_per_accepted if accepted > 0 else None
+                ),
+                "normalized_cost": stats["normalized_cost"],
+                "cost_reference_min": stats["cost_reference_min"],
+                "cost_reference_max": stats["cost_reference_max"],
                 "generated_requests": generated,
                 "accepted": accepted,
                 "rejected": rejected,
@@ -340,8 +302,10 @@ def _eval_ar_cost(args):
             results.append(entry)
             print(
                 f"  {os.path.basename(path)}  AR={entry['acc_ratio']:.4f}  "
-                f"cost={entry['deploy_cost']:.2f}  cpa={entry['avg_cost_per_accepted']:.2f}  "
-                f"w=({loaded_w_acc:.3f}->{entry['final_w_accept']:.3f})  time={exec_time:.2f}s",
+                f"cost_total={entry['deploy_cost']:.2f}  "
+                f"cost_per_accepted={entry['avg_cost_per_accepted']:.2f}  "
+                f"normalized_cost={entry['normalized_cost']}  "
+                f"w=({run_initial_w_acc:.3f}->{entry['final_w_accept']:.3f})  time={exec_time:.2f}s",
                 flush=True,
             )
 
@@ -363,52 +327,102 @@ def _scan_pareto(args):
     cfg = Config()
     _apply_eval_cfg(args, cfg)
     device = _resolve_device()
+    paths = _resolve_episode_paths(args)
+    if not paths:
+        raise FileNotFoundError("No evaluation episodes were resolved for the Pareto scan.")
     vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
         args.checkpoint,
         cfg,
         device,
         reset_weight=cfg.inference.reset_weight,
         override_mode=getattr(args, "controller_mode", None),
+        evaluation_paths=paths,
+        allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
     )
 
-    paths = _resolve_episode_paths(args)
+    if args.pareto_points < 1:
+        raise ValueError("--pareto-points must be at least one.")
     weights = [k / max(1, args.pareto_points - 1) for k in range(args.pareto_points)]
     results = []
-    parsed_cache = {p: parse_episode(p) for p in paths} if len(paths) <= 50 else {}
+    parsed_cache = {}
+    path_errors = {}
+    for path in paths:
+        try:
+            parsed_cache[path] = parse_episode(path)
+        except Exception as exc:
+            path_errors[path] = f"{type(exc).__name__}: {exc}"
+    valid_paths = [path for path in paths if path in parsed_cache]
+    cost_bounds = {}
+    bounds_error = None
+    if valid_paths:
+        try:
+            cost_bounds = cost_reference_bounds_for_paths(valid_paths, cfg)
+        except Exception as exc:
+            bounds_error = f"{type(exc).__name__}: {exc}"
 
     with torch.no_grad():
         for w_acc in weights:
             w_cost = 1.0 - w_acc
             for path in paths:
-                random.seed(DEFAULT_SEED)
-                hl_agent._tie_rng = random.Random(DEFAULT_SEED)
-                ll_agent._tie_rng = random.Random(DEFAULT_SEED + 1)
-                G, reqs, _, topo_id = parsed_cache[path] if path in parsed_cache else parse_episode(path)
-                env = NFVEnvironment(cfg)
-                env.reset(G, reqs, topology_id=topo_id)
-                stats = run_episode(
-                    env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
-                    train=False, fixed_weight=(w_acc, w_cost),
-                )
-                accepted = int(stats.get("accepted", 0))
-                deploy_cost = float(stats["total_deploy_cost"])
-                results.append({
+                entry = {
                     "w_accept": w_acc,
                     "w_cost": w_cost,
-                    "acc_ratio": float(stats["acceptance_ratio"]),
-                    "deploy_cost": deploy_cost,
-                    "avg_cost_per_accepted": (deploy_cost / accepted) if accepted > 0 else 0.0,
-                    "accepted": accepted,
-                    "rejected": int(stats.get("rejected", 0)),
                     "path": path,
+                    "scenario_id": os.path.abspath(os.path.dirname(path)),
+                    "episode_id": os.path.basename(path),
                     "ablation": cfg.train.ablation_mode,
                     "checkpoint": args.checkpoint,
-                })
+                    "expected_scan_points": len(weights),
+                }
+                error = path_errors.get(path) or bounds_error
+                if error is not None:
+                    entry.update({"scan_status": "failed", "error": error})
+                    results.append(entry)
+                    continue
+                try:
+                    random.seed(DEFAULT_SEED)
+                    hl_agent._tie_rng = random.Random(DEFAULT_SEED)
+                    ll_agent._tie_rng = random.Random(DEFAULT_SEED + 1)
+                    G, reqs, _, topo_id = parsed_cache[path]
+                    env = NFVEnvironment(cfg)
+                    env.reset(G, reqs, topology_id=topo_id)
+                    stats = run_episode(
+                        env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
+                        train=False, fixed_weight=(w_acc, w_cost),
+                        cost_reference_bounds=cost_bounds[str(Path(path).resolve())],
+                    )
+                    accepted = int(stats.get("accepted", 0))
+                    deploy_cost = float(stats["total_deploy_cost"])
+                    entry.update({
+                        "acc_ratio": float(stats["acceptance_ratio"]),
+                        "deploy_cost": deploy_cost,
+                        "avg_cost_per_accepted": (deploy_cost / accepted) if accepted > 0 else 0.0,
+                        "cost_per_accepted": (deploy_cost / accepted) if accepted > 0 else None,
+                        "normalized_cost": stats["normalized_cost"],
+                        "cost_reference_min": stats["cost_reference_min"],
+                        "cost_reference_max": stats["cost_reference_max"],
+                        "accepted": accepted,
+                        "rejected": int(stats.get("rejected", 0)),
+                        "scan_status": "completed",
+                    })
+                except Exception as exc:
+                    entry.update(
+                        {"scan_status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                    )
+                results.append(entry)
             w_entries = [e for e in results if abs(e["w_accept"] - w_acc) < 1e-9]
-            print(
-                f"  w_accept={w_acc:.2f}  acc={np.mean([e['acc_ratio'] for e in w_entries]):.4f}  "
-                f"cost={np.mean([e['deploy_cost'] for e in w_entries]):.2f}"
-            )
+            completed = [e for e in w_entries if e["scan_status"] == "completed"]
+            norm_costs = [e["normalized_cost"] for e in completed if e["normalized_cost"] is not None]
+            norm_cost_text = f"{np.mean(norm_costs):.4f}" if norm_costs else "N/A"
+            if completed:
+                print(
+                    f"  w_accept={w_acc:.2f}  "
+                    f"acc={np.mean([e['acc_ratio'] for e in completed]):.4f}  "
+                    f"cost_total={np.mean([e['deploy_cost'] for e in completed]):.2f}  "
+                    f"normalized_cost={norm_cost_text}"
+                )
+            else:
+                print(f"  w_accept={w_acc:.2f}  acc=N/A  cost_total=N/A")
 
     _ensure_parent(args.pareto_out)
     with open(args.pareto_out, "w") as f:
@@ -416,7 +430,7 @@ def _scan_pareto(args):
     print(f"Pareto scan saved → {args.pareto_out}  ({len(results)} entries)")
     if args.compute_hv:
         ref_pt = np.array([args.ref_acc, -args.ref_cost], dtype=np.float64) if (args.ref_acc is not None and args.ref_cost is not None) else None
-        _compute_hv(
+        compute_hv(
             args.pareto_out,
             args.hv_out,
             DEFAULT_HV_EPS,
@@ -431,28 +445,38 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--scan-json", type=str, default="pareto_front.json")
     parser.add_argument("--out", type=str, default="hv_result.json")
-    parser.add_argument("--eps", type=float, default=DEFAULT_HV_EPS)
+    parser.add_argument(
+        "--eps",
+        type=float,
+        default=DEFAULT_HV_EPS,
+        help="Fixed margin beyond normalized objective bounds for the shared HV reference.",
+    )
     parser.add_argument("--pareto-scan", action="store_true")
     parser.add_argument("--ar-cost-only", action="store_true")
-    parser.add_argument("--checkpoint", type=str, default="vgae_hrl_ql_checkpoint.pt")
-    parser.add_argument("--data-dir", type=str, default="data/dataset_01/test")
+    parser.add_argument("--checkpoint", type=str, default=None)
+    parser.add_argument(
+        "--allow-legacy-checkpoint",
+        action="store_true",
+        help="Permit checkpoint evaluation without verifiable configuration and split metadata.",
+    )
+    parser.add_argument("--data-dir", type=str, default=None)
     parser.add_argument("--single-episode", type=str, default="")
     parser.add_argument("--episodes", type=str, nargs="+", default=None)
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--pareto-points", type=int, default=11)
-    parser.add_argument("--max-episodes", type=int, default=10)
-    parser.add_argument("--pareto-out", type=str, default="pareto_front.json")
+    parser.add_argument("--max-episodes", type=int, default=None)
+    parser.add_argument("--pareto-out", type=str, default=None)
     parser.add_argument("--compute-hv", action="store_true")
     parser.add_argument("--hv-out", type=str, default="hv_result.json")
     parser.add_argument("--ref-acc", type=float, default=None)
-    parser.add_argument("--ref-cost", type=float, default=None)
-    parser.add_argument("--c-min", type=float, default=None)
-    parser.add_argument("--c-max", type=float, default=None)
+    parser.add_argument("--ref-cost", type=float, default=None, help="Reference normalized cost (0-1).")
+    parser.add_argument("--c-min", type=float, default=None, help="Scenario reference minimum for cost per accepted SFC.")
+    parser.add_argument("--c-max", type=float, default=None, help="Scenario reference maximum for cost per accepted SFC.")
     parser.add_argument("--ref-front-json", type=str, default="")
     parser.add_argument(
         "--ablation",
         type=str,
-        default="HRL-VGAE",
+        default=None,
         choices=[
             "DefaultBaseline", "Greedy",
             "Random-Fit", "Random-HL",
@@ -465,8 +489,10 @@ def main():
         "--controller-mode",
         type=str,
         default=None,
-        choices=["adaptive", "target_feedback", "operational_feedback", "ar_only", "fixed", "random_continuous"],
+        choices=["adaptive", "target_feedback", "operational_feedback", "ar_only", "fixed"],
     )
+    parser.add_argument("--target-ar", type=float, default=None)
+    parser.add_argument("--cost-budget", type=float, default=None)
     parser.add_argument("--online-adaptation", action="store_true")
     parser.add_argument("--window-size", type=int, default=50)
     parser.add_argument("--reset-weight", action="store_true")
@@ -475,7 +501,39 @@ def main():
     parser.add_argument("--encoder-type", type=str, default="")
     parser.add_argument("--no-pref-state", action="store_true")
     parser.add_argument("--chebyshev-rho", type=float, default=None)
+    parser.add_argument("--topology", type=str, default=None)
+    parser.add_argument("--distribution", type=str, default=None)
+    parser.add_argument("--difficulty", "--workload", dest="difficulty", type=str, default=None)
     args = parser.parse_args()
+
+    experiment_config = load_experiment_config()
+    topology, distribution, difficulty = resolve_scenario(
+        experiment_config,
+        args.topology,
+        args.distribution,
+        args.difficulty,
+    )
+    args.ablation = args.ablation or experiment_config["experiment"]["ablation"]
+    if args.max_episodes is None:
+        args.max_episodes = int(experiment_config["evaluation"]["max_episodes"])
+    if args.pareto_points is None:
+        args.pareto_points = int(experiment_config["evaluation"]["pareto_points"])
+    if args.checkpoint is None:
+        args.checkpoint = resolve_checkpoint(
+            experiment_config, topology, distribution, difficulty, args.ablation
+        )
+    if args.episodes is None and not args.single_episode:
+        args.episodes = resolve_config_episode_paths(
+            experiment_config,
+            topology,
+            distribution,
+            difficulty,
+            args.max_episodes,
+        )
+    if args.pareto_out is None:
+        args.pareto_out = resolve_output_path(
+            experiment_config, topology, distribution, difficulty, args.ablation
+        )
 
     ref_pt = np.array([args.ref_acc, -args.ref_cost], dtype=np.float64) if (args.ref_acc is not None and args.ref_cost is not None) else None
     if args.ar_cost_only:
@@ -483,7 +541,7 @@ def main():
     elif args.pareto_scan:
         _scan_pareto(args)
     else:
-        _compute_hv(
+        compute_hv(
             args.scan_json,
             args.out,
             args.eps,

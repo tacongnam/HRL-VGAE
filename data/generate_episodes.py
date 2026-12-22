@@ -26,12 +26,12 @@ from the master seed, so episodes are independent but reproducible.
 """
 
 import argparse
-import heapq
 import json
+import math
 import os
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from itertools import islice
 
 import networkx as nx
@@ -51,6 +51,15 @@ def _node_id(name) -> int:
     return int(name)
 
 
+def normalize_dataset_version(value) -> str:
+    text = str(value).strip()
+    if text.lower().startswith("v"):
+        text = text[1:]
+    if re.fullmatch(r"\d+", text):
+        return str(int(text))
+    return text
+
+
 def _default_request_config(num_nodes: int, num_vnf_types: int):
     """Baseline generate_test() request params (scheme=easy, duration=50)."""
     return {
@@ -63,6 +72,8 @@ def _default_request_config(num_nodes: int, num_vnf_types: int):
         "vnf_len_max": min(8, num_vnf_types),
         "bw_req_min": 0.0,
         "bw_req_max": 10.0,
+        "chain_lengths": None,
+        "bandwidth_values": None,
     }
 
 
@@ -75,15 +86,70 @@ def _infer_request_config(R_existing: list, num_nodes: int, num_vnf_types: int):
     bws = [r["b_r"] for r in R_existing]
     lens = [len(r["F_r"]) for r in R_existing]
     if len(times) > 1:
-        duration = max(times) - min(times)
-        cfg["arrival_rate"] = float(len(times) / max(duration, 1.0))
+        duration = max(1, int(math.ceil(max(times) - min(times))) + 1)
+        cfg["arrival_rate"] = float(len(times) / duration)
     cfg["bw_req_min"] = float(min(bws))
     cfg["bw_req_max"] = float(max(bws))
     cfg["bandwidth_r"] = (cfg["bw_req_min"], cfg["bw_req_max"])
+    mean_chain = sum(lens) / len(lens)
     cfg["vnf_len_min"] = int(min(lens))
     cfg["vnf_len_max"] = int(max(lens))
-    cfg["segments"] = cfg["vnf_len_max"]
+    cfg["segments"] = min(num_vnf_types, max(1, int(round(mean_chain))))
+    cfg["chain_lengths"] = lens
+    cfg["bandwidth_values"] = bws
     return cfg
+
+
+def validate_generated_episode(data: dict, source_requests: list,
+                               sim_duration: int) -> tuple[bool, str]:
+    if not isinstance(data, dict) or not isinstance(data.get("R"), list):
+        return False, "episode has no R list"
+    requests = data["R"]
+    if not requests:
+        return False, "episode contains no requests"
+    try:
+        times = [float(r["T"]) for r in requests]
+        source_times = [float(r["T"]) for r in source_requests]
+        source_chains = [len(r["F_r"]) for r in source_requests]
+        generated_chains = [len(r["F_r"]) for r in requests]
+        source_mean_chain = sum(source_chains) / len(source_chains)
+        generated_mean_chain = sum(generated_chains) / len(generated_chains)
+    except (KeyError, TypeError, ZeroDivisionError) as exc:
+        return False, f"invalid request record: {exc}"
+
+    observed_span = max(times) - min(times)
+    if observed_span > sim_duration + 1:
+        return False, f"time span {observed_span:.1f} exceeds sim-duration {sim_duration}"
+    if source_times:
+        source_duration = max(1, int(math.ceil(max(source_times) - min(source_times))) + 1)
+        expected_count = max(1, len(source_requests) * sim_duration / source_duration)
+        if abs(len(requests) - expected_count) / expected_count > 0.35:
+            return False, (
+                f"request count {len(requests)} differs from source-scaled "
+                f"expectation {expected_count:.0f}"
+            )
+    if abs(generated_mean_chain - source_mean_chain) > 1.25:
+        return False, (
+            f"mean SFC chain length differs: source={source_mean_chain:.2f}, "
+            f"generated={generated_mean_chain:.2f}"
+        )
+    return True, "ok"
+
+
+def _require_reusable_episode(path: str, source_requests: list, sim_duration: int) -> None:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if (
+        not isinstance(data, dict)
+        or "V" not in data
+        or "E" not in data
+        or "R" not in data
+        or not isinstance(data["R"], list)
+    ):
+        raise ValueError(f"Existing output file has invalid episode structure: {path}")
+    valid, reason = validate_generated_episode(data, source_requests, sim_duration)
+    if not valid:
+        raise ValueError(f"Existing output file is invalid ({reason}): {path}")
 
 
 def _build_work_graph(V: dict, E: list) -> nx.Graph:
@@ -122,105 +188,150 @@ def _vnf_delay_at(ftype: dict, node: int) -> float:
 
 
 class _GenManager:
-    """Minimal current-manager: per-operation CPU/RAM/HDD/BW release."""
+    """Track host and link reservations over their actual occupation intervals."""
 
     def __init__(self, G: nx.Graph):
         self.G = G
         self.t = 0
-        self._op_heap = []
-        self._op_counter = 0
+        self._host_reservations = defaultdict(list)
+        self._bw_reservations = defaultdict(list)
 
     def copy_fresh(self) -> "_GenManager":
         return _GenManager(self.G.copy())
 
     def advance(self):
         self.t += 1
-        self._release()
 
-    def _release(self):
-        t_float = float(self.t)
-        adj = self.G._adj
-        nodes = self.G.nodes
-        while self._op_heap and self._op_heap[0][0] < t_float:
-            _, _, spec = heapq.heappop(self._op_heap)
-            if spec[0] == "link":
-                _, path, bw = spec
-                for i in range(len(path) - 1):
-                    adj[path[i]][path[i + 1]]["bw_free"] += bw
-            elif spec[0] == "cpu":
-                _, node, cpu_req, ram_req, hdd_req = spec
-                nd = nodes[node]
-                nd["cpu_free"] += cpu_req
-                nd["ram_free"] += ram_req
-                nd["hdd_free"] += hdd_req
+    @staticmethod
+    def _minimum_free(capacity: float, reservations, start: float, end: float, tentative=()) -> float:
+        start, end = float(start), float(end)
+        points = {start}
+        if end > start:
+            points.update(
+                boundary
+                for ts, te, _ in reservations
+                for boundary in (ts, te)
+                if start < boundary < end
+            )
+            points.update(
+                boundary
+                for ts, te, _ in tentative
+                for boundary in (ts, te)
+                if start < boundary < end
+            )
+        return min(
+            float(capacity)
+            - sum(amount for ts, te, amount in reservations if ts <= point < te)
+            - sum(amount for ts, te, amount in tentative if ts <= point < te)
+            for point in points
+        )
 
-    def check_deploy_vnf(self, node: int, ftype: dict, tent_cpu, tent_ram, tent_hdd) -> bool:
+    def path_intervals(self, path, start: float):
+        cursor = float(start)
+        intervals = []
+        for i in range(len(path) - 1):
+            u, v = path[i], path[i + 1]
+            delay = float(self.G[u][v].get("delay", 0.0))
+            if delay < 0.0:
+                raise ValueError("Link delay must be non-negative.")
+            link_end = cursor + delay
+            if link_end > cursor:
+                intervals.append((u, v, cursor, link_end))
+            cursor = link_end
+        return intervals, cursor
+
+    def check_deploy_vnf(self, node: int, ftype: dict, tentative, t_start: float, t_end: float) -> bool:
         nd = self.G.nodes[node]
-        if nd["cpu_free"] - tent_cpu[node] < float(ftype["c_f"]):
+        cpu = float(ftype["c_f"])
+        ram = float(ftype.get("r_f", 0.0))
+        hdd = float(ftype.get("h_f", 0.0))
+        if self._minimum_free(
+            float(nd.get("cpu_total", nd["cpu_free"])),
+            self._host_reservations[(node, "cpu")],
+            t_start,
+            t_end,
+            tentative[(node, "cpu")],
+        ) + 1e-9 < cpu:
             return False
-        if nd["ram_free"] - tent_ram[node] < float(ftype.get("r_f", 0.0)):
+        if self._minimum_free(
+            float(nd.get("ram_total", nd["ram_free"])),
+            self._host_reservations[(node, "ram")],
+            t_start,
+            t_end,
+            tentative[(node, "ram")],
+        ) + 1e-9 < ram:
             return False
-        hdd_cap = nd["hdd_free"]
-        if hdd_cap > 0.0 and hdd_cap - tent_hdd[node] < float(ftype.get("h_f", 0.0)):
+        hdd_cap = float(nd.get("hdd_total", nd["hdd_free"]))
+        if hdd_cap > 0.0 and self._minimum_free(
+            hdd_cap,
+            self._host_reservations[(node, "hdd")],
+            t_start,
+            t_end,
+            tentative[(node, "hdd")],
+        ) + 1e-9 < hdd:
             return False
         return True
 
-    def remaining_bw(self, u: int, v: int) -> float:
-        return self.G[u][v]["bw_free"]
+    def remaining_bw(self, u: int, v: int, start=None, end=None, tentative=()) -> float:
+        start = float(self.t if start is None else start)
+        end = start if end is None else float(end)
+        edge_key = tuple(sorted((u, v)))
+        reservations = self._bw_reservations[edge_key]
+        points = {start}
+        if end > start:
+            points.update(
+                boundary
+                for ts, te, _ in reservations
+                for boundary in (ts, te)
+                if start < boundary < end
+            )
+            points.update(
+                boundary
+                for eu, ev, ts, te in tentative
+                if tuple(sorted((eu, ev))) == edge_key
+                for boundary in (ts, te)
+                if start < boundary < end
+            )
+        capacity = float(self.G[u][v]["bw_total"])
+        return min(
+            (
+                capacity
+                - sum(amount for ts, te, amount in reservations if ts <= point < te)
+            )
+            / (
+                1
+                + sum(
+                    1
+                    for eu, ev, ts, te in tentative
+                    if tuple(sorted((eu, ev))) == edge_key and ts <= point < te
+                )
+            )
+            for point in points
+        )
 
     def deploy(self, sfc: dict):
         t = float(sfc["start"])
-        adj = self.G._adj
-        nodes = self.G.nodes
         bw = sfc["br"]
         for node, path, ftype in sfc["placements"]:
-            if len(path) > 1:
-                link_delay = sum(
-                    adj[path[i]][path[i + 1]]["delay"] for i in range(len(path) - 1)
-                )
-                finish_route = t + link_delay
-                for i in range(len(path) - 1):
-                    adj[path[i]][path[i + 1]]["bw_free"] -= bw
-                heapq.heappush(
-                    self._op_heap,
-                    (finish_route, self._op_counter, ("link", tuple(path), bw)),
-                )
-                self._op_counter += 1
-                t = finish_route
+            intervals, t = self.path_intervals(path, t)
+            for u, v, link_start, link_end in intervals:
+                self._bw_reservations[tuple(sorted((u, v)))].append((link_start, link_end, bw))
             if ftype is not None:
                 cpu_req = float(ftype["c_f"])
                 ram_req = float(ftype.get("r_f", 0.0))
                 hdd_req = float(ftype.get("h_f", 0.0))
-                nd = nodes[node]
-                nd["cpu_free"] -= cpu_req
-                nd["ram_free"] -= ram_req
-                nd["hdd_free"] -= hdd_req
+                nd = self.G.nodes[node]
+                for kind, amount in (("cpu", cpu_req), ("ram", ram_req), ("hdd", hdd_req)):
+                    if amount > 0.0:
+                        self._host_reservations[(node, kind)].append((t, t + nd["proc_delay"] + _vnf_delay_at(ftype, node), amount))
                 proc = nd["proc_delay"] + _vnf_delay_at(ftype, node)
                 finish_serve = t + proc
-                heapq.heappush(
-                    self._op_heap,
-                    (
-                        finish_serve,
-                        self._op_counter,
-                        ("cpu", node, cpu_req, ram_req, hdd_req),
-                    ),
-                )
-                self._op_counter += 1
                 t = finish_serve
         dest_path = sfc["dest_path"]
-        if dest_path is not None and len(dest_path) > 1:
-            link_delay = sum(
-                adj[dest_path[i]][dest_path[i + 1]]["delay"]
-                for i in range(len(dest_path) - 1)
-            )
-            finish_route = t + link_delay
-            for i in range(len(dest_path) - 1):
-                adj[dest_path[i]][dest_path[i + 1]]["bw_free"] -= bw
-            heapq.heappush(
-                self._op_heap,
-                (finish_route, self._op_counter, ("link", tuple(dest_path), bw)),
-            )
-            self._op_counter += 1
+        if dest_path is not None:
+            intervals, _ = self.path_intervals(dest_path, t)
+            for u, v, link_start, link_end in intervals:
+                self._bw_reservations[tuple(sorted((u, v)))].append((link_start, link_end, bw))
 
 
 def _choose_close_node(G: nx.Graph, current: int, candidates: list, rng: np.random.Generator):
@@ -284,21 +395,26 @@ def create_feasible_sfc(
     segments: int,
     bandwidth: tuple,
     delay_ratio: tuple,
+    chain_lengths: list | None = None,
+    bandwidth_values: list | None = None,
 ):
     G = manager.G
     server_nodes = [u for u, nd in G.nodes(data=True) if nd["server"]]
     switch_nodes = [u for u, nd in G.nodes(data=True) if not nd["server"]]
     if not server_nodes or not switch_nodes or not F:
         return None
-    n_vnf = int(rng.integers(1, max(1, segments) + 1))
+    if chain_lengths:
+        n_vnf = int(chain_lengths[int(rng.integers(0, len(chain_lengths)))])
+        n_vnf = max(1, min(n_vnf, len(F)))
+    else:
+        n_vnf = int(rng.integers(1, max(1, segments) + 1))
     st = int(switch_nodes[int(rng.integers(0, len(switch_nodes)))])
     current = st
     Fr = []
     placements = []
-    tent_cpu = defaultdict(float)
-    tent_ram = defaultdict(float)
-    tent_hdd = defaultdict(float)
-    tent_edges = Counter()
+    tentative_hosts = defaultdict(lambda: defaultdict(list))
+    tentative_edges = []
+    planning_t = float(start)
     for _ in range(n_vnf):
         type_ids = [i for i in range(len(F)) if not Fr or i != Fr[-1]]
         if not type_ids:
@@ -307,24 +423,34 @@ def create_feasible_sfc(
         for _try in range(20):
             fi = int(type_ids[int(rng.integers(0, len(type_ids)))])
             ftype = F[fi]
-            candidates = [
-                n
-                for n in server_nodes
-                if manager.check_deploy_vnf(n, ftype, tent_cpu, tent_ram, tent_hdd)
-            ]
+            candidate_paths = {}
+            for n in server_nodes:
+                path = _create_path(G, current, n, rng)
+                if path is None:
+                    continue
+                intervals, host_start = manager.path_intervals(path, planning_t)
+                proc = G.nodes[n]["proc_delay"] + _vnf_delay_at(ftype, n)
+                serve_end = host_start + proc
+                if manager.check_deploy_vnf(
+                    n, ftype, tentative_hosts, host_start, serve_end
+                ):
+                    candidate_paths[n] = (path, intervals, host_start, serve_end)
+            candidates = list(candidate_paths)
             if not candidates:
                 continue
             chosen = _choose_close_node(G, current, candidates, rng)
-            path = _create_path(G, current, chosen, rng)
-            if path is None:
-                continue
+            path, intervals, host_start, serve_end = candidate_paths[chosen]
             Fr.append(fi)
             placements.append((chosen, path, ftype))
-            tent_cpu[chosen] += float(ftype["c_f"])
-            tent_ram[chosen] += float(ftype.get("r_f", 0.0))
-            tent_hdd[chosen] += float(ftype.get("h_f", 0.0))
-            for i in range(len(path) - 1):
-                tent_edges[tuple(sorted((path[i], path[i + 1])))] += 1
+            for kind, amount in (
+                ("cpu", float(ftype["c_f"])),
+                ("ram", float(ftype.get("r_f", 0.0))),
+                ("hdd", float(ftype.get("h_f", 0.0))),
+            ):
+                if amount > 0.0:
+                    tentative_hosts[(chosen, kind)].append((host_start, serve_end, amount))
+            tentative_edges.extend(intervals)
+            planning_t = serve_end
             current = chosen
             placed = True
             break
@@ -334,24 +460,36 @@ def create_feasible_sfc(
     dest_path = _create_path(G, current, dest, rng)
     if dest_path is None:
         return None
-    for i in range(len(dest_path) - 1):
-        tent_edges[tuple(sorted((dest_path[i], dest_path[i + 1])))] += 1
+    dest_intervals, _ = manager.path_intervals(dest_path, planning_t)
+    all_link_intervals = [*tentative_edges, *dest_intervals]
     min_delay = _sfc_min_delay(G, placements, dest_path)
     bw_lo, bw_hi = bandwidth
-    if tent_edges:
-        max_bw = min(
-            bw_hi,
-            min(
-                manager.remaining_bw(u, v) / cnt for (u, v), cnt in tent_edges.items()
-            ),
-        )
+    if all_link_intervals:
+        max_bw = bw_hi
+        planned_edges = []
+        for u, v, link_start, link_end in all_link_intervals:
+            max_bw = min(
+                max_bw,
+                manager.remaining_bw(
+                    u,
+                    v,
+                    link_start,
+                    link_end,
+                    tentative=planned_edges,
+                ),
+            )
+            planned_edges.append((u, v, link_start, link_end))
     else:
         max_bw = bw_hi
     if max_bw < bw_lo:
         return None
     ratio = float(rng.uniform(delay_ratio[0], delay_ratio[1]))
     dr = (start - arrival) + min_delay * ratio
-    br = float(rng.uniform(bw_lo, max_bw)) if max_bw > bw_lo else float(max_bw)
+    if bandwidth_values:
+        sampled_bw = float(bandwidth_values[int(rng.integers(0, len(bandwidth_values)))])
+        br = float(min(max_bw, max(bw_lo, sampled_bw)))
+    else:
+        br = float(rng.uniform(bw_lo, max_bw)) if max_bw > bw_lo else float(max_bw)
     return {
         "arrival": float(arrival),
         "start": int(start),
@@ -362,6 +500,18 @@ def create_feasible_sfc(
         "dr": dr,
         "placements": placements,
         "dest_path": dest_path,
+    }
+
+
+def _serialize_request(sfc: dict) -> dict:
+    """Serialize d_max as a duration from arrival; planned start slack is included."""
+    return {
+        "T": round(float(sfc["arrival"]), 10),
+        "st_r": f"v{sfc['st']}",
+        "d_r": f"v{sfc['dest']}",
+        "F_r": [int(x) for x in sfc["Fr"]],
+        "b_r": round(float(sfc["br"]), 4),
+        "d_max": round(float(sfc["dr"]), 10),
     }
 
 
@@ -376,6 +526,8 @@ def generate_requests(
     delay_ratio: tuple = (1.0, 1.2),
     segments: int = None,
     scheme: str = "easy",
+    chain_lengths: list | None = None,
+    bandwidth_values: list | None = None,
     **_ignored,
 ) -> list:
     """Baseline generate_requests: Poisson arrivals, Exponential start, feasible SFC."""
@@ -408,12 +560,16 @@ def generate_requests(
             if use_base:
                 # Hard-style: ignore already-used resources (may be infeasible).
                 sfc = create_feasible_sfc(
-                    base_manager, F, rng, arr, st, segments, bandwidth, delay_ratio
+                    base_manager, F, rng, arr, st, segments, bandwidth, delay_ratio,
+                    chain_lengths=chain_lengths,
+                    bandwidth_values=bandwidth_values,
                 )
                 deploy_on_manager = False
             else:
                 sfc = create_feasible_sfc(
-                    manager, F, rng, arr, st, segments, bandwidth, delay_ratio
+                    manager, F, rng, arr, st, segments, bandwidth, delay_ratio,
+                    chain_lengths=chain_lengths,
+                    bandwidth_values=bandwidth_values,
                 )
                 if sfc is None:
                     # Silent-drop fix: the current manager is saturated here. The
@@ -423,7 +579,9 @@ def generate_requests(
                     # deployed on ``manager`` (it is infeasible there), so the
                     # manager's resource accounting stays uncorrupted.
                     sfc = create_feasible_sfc(
-                        base_manager, F, rng, arr, st, segments, bandwidth, delay_ratio
+                        base_manager, F, rng, arr, st, segments, bandwidth, delay_ratio,
+                        chain_lengths=chain_lengths,
+                        bandwidth_values=bandwidth_values,
                     )
                     deploy_on_manager = False
                 else:
@@ -432,16 +590,7 @@ def generate_requests(
                 continue
             if deploy_on_manager:
                 manager.deploy(sfc)
-            R.append(
-                {
-                    "T": round(float(sfc["arrival"]), 10),
-                    "st_r": f"v{sfc['st']}",
-                    "d_r": f"v{sfc['dest']}",
-                    "F_r": [int(x) for x in sfc["Fr"]],
-                    "b_r": round(float(sfc["br"]), 4),
-                    "d_max": round(float(sfc["dr"]), 10),
-                }
-            )
+            R.append(_serialize_request(sfc))
     R.sort(key=lambda r: r["T"])
     return R
 
@@ -543,22 +692,11 @@ def main():
         ep_seed = int(master_rng.integers(0, 2**31))
         out_path = os.path.join(args.out_dir, f"episode_{ep:04d}.json")
         if os.path.isfile(out_path):
-            try:
-                with open(out_path, "r", encoding="utf-8") as f:
-                    cur_data = json.load(f)
-                if (
-                    isinstance(cur_data, dict)
-                    and "V" in cur_data
-                    and "E" in cur_data
-                    and "R" in cur_data
-                    and isinstance(cur_data["R"], list)
-                ):
-                    print(
-                        f"  Ep {ep + 1:4d}/{args.num_episodes} | exists (reusing) | {os.path.basename(out_path)}"
-                    )
-                    continue
-            except Exception:
-                pass
+            _require_reusable_episode(out_path, R_existing, args.sim_duration)
+            print(
+                f"  Ep {ep + 1:4d}/{args.num_episodes} | exists (reusing) | {os.path.basename(out_path)}"
+            )
+            continue
         ep_rng = np.random.default_rng(ep_seed)
         R = generate_requests(
             V,
@@ -571,9 +709,15 @@ def main():
             delay_ratio=req_cfg["delay_ratio"],
             segments=req_cfg["segments"],
             scheme=req_cfg["scheme"],
+            chain_lengths=req_cfg.get("chain_lengths"),
+            bandwidth_values=req_cfg.get("bandwidth_values"),
         )
         episode = {"V": V, "E": E, "F": F, "R": R}
-        with open(out_path, "w") as f:
+        if R_existing:
+            valid, reason = validate_generated_episode(episode, R_existing, args.sim_duration)
+            if not valid:
+                print(f"  WARNING: generated episode differs from source scenario: {reason}")
+        with open(out_path, "x", encoding="utf-8") as f:
             json.dump(episode, f, indent=2)
         print(
             f"  Ep {ep + 1:4d}/{args.num_episodes} | requests={len(R):5d} | seed={ep_seed} | {os.path.basename(out_path)}"

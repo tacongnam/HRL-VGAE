@@ -1,6 +1,7 @@
 import numpy as np
 import networkx as nx
-from typing import List, Tuple
+from pathlib import Path
+from typing import Dict, Iterable, List, Tuple
 from config import Config
 
 
@@ -23,6 +24,7 @@ def init_cost(path_len: int, cfg: Config) -> float:
 
 
 def total_deploy_cost(G: nx.Graph, allocations: List[Tuple], cfg: Config) -> float:
+    """Sum the modeled node, bandwidth, and initialization charges for allocations."""
     dc = cfg.deploy_cost
     total = 0.0
     for item in allocations:
@@ -39,6 +41,91 @@ def total_deploy_cost(G: nx.Graph, allocations: List[Tuple], cfg: Config) -> flo
         total += dc.w_bw * link_deploy_cost(bw, path_len, cfg)
         total += dc.w_init * init_cost(path_len, cfg)
     return total
+
+
+def normalize_cost(cost: float, reference_min: float, reference_max: float) -> float:
+    """Normalize average deployment cost per accepted SFC to a relative degradation.
+
+    The metric is episode total deployment cost divided by accepted SFC count.
+    Acceptance ratio remains accepted/offered in [0, 1]; higher is better for
+    acceptance ratio, while lower normalized cost is better. A zero-width
+    reference range maps to 0.0 because no relative degradation can be measured.
+    """
+    cost = float(cost)
+    reference_min = float(reference_min)
+    reference_max = float(reference_max)
+    if not all(np.isfinite(value) for value in (cost, reference_min, reference_max)):
+        raise ValueError("Cost and reference bounds must be finite.")
+    if reference_max < reference_min:
+        raise ValueError("cost_reference_max must be >= cost_reference_min.")
+    span = reference_max - reference_min
+    if span <= 1e-12:
+        return 0.0
+    return float(np.clip((cost - reference_min) / span, 0.0, 1.0))
+
+
+def scenario_cost_reference_bounds(env, requests: Iterable) -> Tuple[float, float]:
+    """Return fixed scenario bounds for cost per accepted SFC.
+
+    The lower reference is the theoretical non-negative cost floor (0). The
+    upper reference is the largest conservative per-request deployment-cost
+    bound across the supplied scenario request population. It uses only request
+    and topology data, never method outcomes; all methods and episodes in the
+    same scenario therefore use the same fixed bounds.
+    """
+    upper = max(
+        (float(env.estimate_sfc_max_cost(request)) for request in requests),
+        default=0.0,
+    )
+    if not np.isfinite(upper) or upper < 0.0:
+        raise ValueError(f"Invalid scenario cost reference maximum: {upper}")
+    return 0.0, upper
+
+
+def cost_reference_bounds_for_paths(paths: Iterable[str], cfg: Config) -> Dict[str, Tuple[float, float]]:
+    """Build common cost bounds for each input folder/scenario.
+
+    For evaluation files under data/test/<topology>/<distribution>/<difficulty>,
+    all sibling episode files contribute to one scenario reference. For flat
+    training episode files, the configured scenario and topology ID define the
+    reference group.
+    """
+    from data import parse_episode
+    from env import NFVEnvironment
+
+    requested = [Path(path).resolve() for path in paths]
+    candidates = set(requested)
+    for path in requested:
+        parts = {part.lower() for part in path.parts}
+        if "test" in parts and path.name.startswith("episode_"):
+            candidates.update(sibling.resolve() for sibling in path.parent.glob("episode_*.json"))
+
+    group_max: Dict[tuple, float] = {}
+    requested_group: Dict[str, tuple] = {}
+    for path in sorted(candidates):
+        graph, requests, _, topology_id = parse_episode(str(path))
+        env = NFVEnvironment(cfg)
+        env.reset(graph, requests, topology_id=topology_id)
+        _, reference_max = scenario_cost_reference_bounds(env, requests)
+
+        parts = {part.lower() for part in path.parts}
+        if "test" in parts:
+            group = ("evaluation", str(path.parent))
+        else:
+            group = (
+                "training",
+                str(path.parent),
+                str(cfg.experiment_scenario.scenario_key),
+                str(topology_id),
+            )
+        group_max[group] = max(group_max.get(group, 0.0), reference_max)
+        if path in requested:
+            requested_group[str(path)] = group
+
+    return {
+        path: (0.0, group_max[group])
+        for path, group in requested_group.items()
+    }
 
 
 def deploy_cost_breakdown(G: nx.Graph, allocations: List[Tuple], cfg: Config) -> dict:

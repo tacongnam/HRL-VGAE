@@ -79,7 +79,7 @@ class ParetoConfig:
     cost_weight_init: float = 0.5
     w_min: float = 0.05
     w_max: float = 0.95
-    controller_mode: str = "adaptive"  # "ar_only", "fixed", "random_continuous", "operational_feedback"
+    controller_mode: str = "adaptive"  # "ar_only", "fixed", "operational_feedback"
     adaptive_window_n: int = 10
     adaptive_warmup: int = 2
     ema_alpha: float = 0.3
@@ -87,6 +87,8 @@ class ParetoConfig:
     eta: float = 0.5
     delta_a: float = 1e-6
     delta_c: float = 1e-6
+    theta_limit: float = 2.0
+    max_weight_step: float = 0.25
     target_ar: Optional[float] = None
     cost_budget: Optional[float] = None
     alpha_w: float = 0.05
@@ -140,7 +142,6 @@ class TrainConfig:
     k_hop_explore: int = 3
     ablation_mode: str = "HRL-VGAE"
     use_preference_in_state: bool = True
-    random_pref_prob: float = 0.5  # Tỷ lệ episode dùng random preference sampling
 
 
 @dataclass

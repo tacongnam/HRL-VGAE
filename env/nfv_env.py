@@ -1,4 +1,5 @@
 import bisect
+import hashlib
 import heapq
 import math
 import random
@@ -18,10 +19,11 @@ from utils.graph_generator import get_node_features
 
 
 class NFVEnvironment:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, seed: Optional[int] = None):
         self.cfg = cfg
-        self.rng = random.Random(cfg.train.seed)
-        np.random.seed(cfg.train.seed)
+        effective_seed = cfg.train.seed if seed is None else int(seed)
+        self.rng = random.Random(effective_seed)
+        np.random.seed(effective_seed)
         self.G: nx.Graph = None
         self._all_requests: List[SFCRequest] = []
         self.queue: List[SFCRequest] = []
@@ -30,6 +32,7 @@ class NFVEnvironment:
         self.next_sfc_id: int = 0
         self.accepted: int = 0
         self.rejected: int = 0
+        self.expired: int = 0
         self.total_attempted: int = 0
         self._dataset_mode: bool = False
         self._req_cursor: int = 0
@@ -58,7 +61,24 @@ class NFVEnvironment:
         self._sfc_dl_scale: float = float(cfg.sfc.deadline_max)
         self._sfc_cpu_scale: float = float(cfg.network.cpu_capacity_mips)
         self._vnf_cpu_scale: float = float(cfg.network.cpu_capacity_mips)
-        self._max_norm_revenue: float = 1.0
+        self._max_norm_revenue: float = self._canonical_max_revenue(cfg)
+
+    @staticmethod
+    def _canonical_max_revenue(cfg: Config) -> float:
+        sc, rc = cfg.sfc, cfg.reward
+        if rc.mu_cpu < 0.0 or rc.mu_bw < 0.0:
+            raise ValueError("Revenue coefficients must be non-negative.")
+        if sc.cpu_req_max < 0.0 or sc.bw_req_max < 0.0:
+            raise ValueError("Maximum request resource values must be non-negative.")
+        max_chain_length = max(1, int(sc.vnf_len_max))
+        return max(
+            (
+                rc.mu_cpu * chain_length * sc.cpu_req_max
+                + rc.mu_bw * sc.bw_req_max * (chain_length + 1)
+            )
+            / chain_length
+            for chain_length in range(1, max_chain_length + 1)
+        ) or 1e-6
 
     @staticmethod
     def _res_query(times: List[float], values: List[float], t: float) -> float:
@@ -68,6 +88,28 @@ class NFVEnvironment:
         if idx < 0:
             idx = 0
         return float(values[idx])
+
+    @staticmethod
+    def _res_interval_min(
+        times: List[float],
+        values: List[float],
+        t_start: float,
+        t_end: Optional[float] = None,
+    ) -> float:
+        ts = float(t_start)
+        te = None if t_end is None else float(t_end)
+        if te is not None and te <= ts:
+            return float("inf")
+        if len(times) == 1:
+            return float(values[-1])
+        if te is None:
+            te = float(times[-1])
+
+        minimum = NFVEnvironment._res_query(times, values, ts)
+        for boundary in times:
+            if ts < float(boundary) < te:
+                minimum = min(minimum, NFVEnvironment._res_query(times, values, float(boundary)))
+        return float(minimum)
 
     @staticmethod
     def _res_set(
@@ -85,23 +127,23 @@ class NFVEnvironment:
         delta = float(val) - cur_s
         if abs(delta) < 1e-9:
             return
+        if delta < 0.0:
+            minimum = NFVEnvironment._res_interval_min(times, values, t_s, t_e)
+            if minimum + delta < -1e-9:
+                raise ValueError("Resource overcommit: insufficient capacity for reservation interval.")
         cur_e = NFVEnvironment._res_query(times, values, t_e)
-        idx_s = bisect.bisect_right(times, t_s)
-        if idx_s == 0 or times[idx_s - 1] != t_s:
+        idx_s = bisect.bisect_left(times, t_s)
+        if idx_s == len(times) or times[idx_s] != t_s:
             times.insert(idx_s, t_s)
             values.insert(idx_s, cur_s)
-        idx_e = bisect.bisect_right(times, t_e)
-        if idx_e == 0 or times[idx_e - 1] != t_e:
+        idx_e = bisect.bisect_left(times, t_e)
+        if idx_e == len(times) or times[idx_e] != t_e:
             times.insert(idx_e, t_e)
             values.insert(idx_e, cur_e)
         start_idx = bisect.bisect_left(times, t_s)
         end_idx = bisect.bisect_left(times, t_e)
         for i in range(start_idx, end_idx):
             values[i] += delta
-        for j in (end_idx, start_idx):
-            if 0 < j < len(times) and abs(values[j] - values[j - 1]) < 1e-9:
-                times.pop(j)
-                values.pop(j)
 
     @staticmethod
     def _res_range(times: List[float], t_start: float, t_end: float) -> Tuple[float, float]:
@@ -156,6 +198,7 @@ class NFVEnvironment:
     ) -> Dict[str, Any]:
         self.accepted = 0
         self.rejected = 0
+        self.expired = 0
         self.total_attempted = 0
         self.total_deploy_cost = 0.0
         self.total_node_placement_cost = 0.0
@@ -173,20 +216,38 @@ class NFVEnvironment:
             self._dataset_mode = True
             self.G = G.copy()
             self._init_timelines()
-            self.topology_id = topology_id
+            self.topology_id = topology_id or self._topology_fingerprint(self.G)
             self._all_requests = sorted(requests, key=lambda r: r.arrival_time)
+            for request in self._all_requests:
+                if (
+                    isinstance(request, SFCRequest)
+                    and self.norm_revenue(request) > self._max_norm_revenue + 1e-6
+                ):
+                    raise ValueError(
+                        "Dataset request revenue exceeds the configured canonical "
+                        "normalization bound; update the SFC request limits."
+                    )
             self._req_cursor = 0
             self._flush_arrivals_initial()
         else:
             self._dataset_mode = False
             self.G = build_substrate_network(self.cfg, self.rng)
             self._init_timelines()
-            self.topology_id = None
+            self.topology_id = self._topology_fingerprint(self.G)
             self._all_requests = []
             self.next_sfc_id = 0
             self._arrive_sfcs_random()
         self._init_scales_and_topology_stats()
         return self._get_obs()
+
+    @staticmethod
+    def _topology_fingerprint(G: nx.Graph) -> str:
+        nodes = tuple(sorted(G.nodes()))
+        edges = tuple(
+            sorted((u, v) if u <= v else (v, u) for u, v in G.edges())
+        )
+        signature = repr((nodes, edges)).encode("utf-8")
+        return "runtime-" + hashlib.sha256(signature).hexdigest()[:16]
 
     def _init_scales_and_topology_stats(self):
         if self.topology_id and self.topology_id in self._topo_stats_cache:
@@ -215,26 +276,19 @@ class NFVEnvironment:
         self._c_ram_max = max((float(nd.get("cost_ram", 0.0)) for nd in server_nodes), default=0.0)
         self._c_stor_max = max((float(nd.get("cost_stor", 0.0)) for nd in server_nodes), default=0.0)
 
-        if self._dataset_mode and self._all_requests:
-            reqs = self._all_requests
-            self._sfc_bw_scale = max(max(float(r.bandwidth) for r in reqs), 1.0)
-            self._sfc_fk_scale = max(max(float(r.F_k) for r in reqs), 1.0)
-            self._sfc_dl_scale = max(max(float(r.deadline - r.arrival_time) for r in reqs), 1.0)
-            self._sfc_cpu_scale = max(max(float(r.total_cpu_req()) for r in reqs), 1.0)
-            self._vnf_cpu_scale = max(max((float(v.cpu_req) for r in reqs for v in r.vnf_sequence), default=0.0), 1.0)
-            self._max_norm_revenue = max(max(self.norm_revenue(r) for r in reqs), 1e-6)
+        if self._dataset_mode:
+            self._sfc_bw_scale = max(float(self.cfg.sfc.bw_req_max), 1.0)
+            self._sfc_fk_scale = max(float(self.cfg.sfc.vnf_len_max), 1.0)
+            self._sfc_dl_scale = max(float(self.cfg.sfc.deadline_max), 1.0)
+            self._sfc_cpu_scale = max(float(self.cfg.network.cpu_capacity_mips), 1.0)
+            self._vnf_cpu_scale = max(float(self.cfg.network.cpu_capacity_mips), 1.0)
         else:
-            sc, nc, rc = self.cfg.sfc, self.cfg.network, self.cfg.reward
+            sc, nc = self.cfg.sfc, self.cfg.network
             self._sfc_bw_scale = max(float(sc.bw_req_max), 1.0)
             self._sfc_fk_scale = max(float(sc.vnf_len_max), 1.0)
             self._sfc_dl_scale = max(float(sc.deadline_max), 1.0)
             self._sfc_cpu_scale = max(float(sc.vnf_len_max * sc.cpu_req_max), float(nc.cpu_capacity_mips), 1.0)
             self._vnf_cpu_scale = max(float(sc.cpu_req_max), float(nc.cpu_capacity_mips), 1.0)
-            self._max_norm_revenue = max(
-                (rc.mu_cpu * sc.vnf_len_max * sc.cpu_req_max + rc.mu_bw * sc.bw_req_max * (sc.vnf_len_max + 1))
-                / max(1, sc.vnf_len_min),
-                1e-6,
-            )
 
     def get_hop_distance_norm(self, src: int, dst: int) -> float:
         d = self._hop_dists.get(src, {}).get(dst, self.num_nodes - 1)
@@ -278,6 +332,7 @@ class NFVEnvironment:
                 self.queue.append(r)
             else:
                 self.rejected += 1
+                self.expired += 1
                 self.total_attempted += 1
             cur += 1
         self._req_cursor = cur
@@ -293,6 +348,7 @@ class NFVEnvironment:
                 self.queue.append(r)
             else:
                 self.rejected += 1
+                self.expired += 1
                 self.total_attempted += 1
             cur += 1
         self._req_cursor = cur
@@ -301,6 +357,7 @@ class NFVEnvironment:
             for q in self.queue:
                 if q.deadline <= t:
                     self.rejected += 1
+                    self.expired += 1
                     self.total_attempted += 1
                 else:
                     valid.append(q)
@@ -318,6 +375,7 @@ class NFVEnvironment:
         for q in self.queue:
             if q.deadline <= t:
                 self.rejected += 1
+                self.expired += 1
                 self.total_attempted += 1
             else:
                 valid.append(q)
@@ -335,6 +393,26 @@ class NFVEnvironment:
         t_end = item[7] if len(item) > 7 else None
         return node, path, cpu_req, bw, ram_req, hdd_req, t_start, t_end
 
+    def _route_timing(
+        self, path: List[int], t_start: float
+    ) -> Tuple[float, List[Tuple[int, int, float, float]]]:
+        adj = self.G._adj
+        route_end = float(t_start)
+        link_intervals = []
+        for i in range(len(path) - 1):
+            edge = adj[path[i]][path[i + 1]]
+            delay = float(edge.get("delay", 0.0))
+            if delay < 0.0:
+                raise ValueError("Link delay must be non-negative.")
+            link_end = route_end + delay
+            if link_end > route_end:
+                link_intervals.append((path[i], path[i + 1], route_end, link_end))
+            route_end = link_end
+        return route_end, link_intervals
+
+    def route_arrival_time(self, path: List[int], t_start: float) -> float:
+        return self._route_timing(path, t_start)[0]
+
     def allocate(
         self,
         node: int,
@@ -347,28 +425,58 @@ class NFVEnvironment:
         t_end: Optional[float] = None,
     ):
         ts = float(self.t) if t_start is None else float(t_start)
+        adj = self.G._adj
+        route_end, link_intervals = self._route_timing(path, ts)
         if t_end is None:
-            adj = self.G._adj
-            path_d = sum(adj[path[i]][path[i + 1]].get("delay", 0.0) for i in range(len(path) - 1)) if len(path) > 1 else 0.0
             proc_d = self.G.nodes[node].get("proc_delay", 0.0) if cpu_req > 0.0 else 0.0
-            te = ts + max(1.0, path_d + proc_d)
+            te = ts + max(1.0, route_end - ts + proc_d)
         else:
             te = float(t_end)
+        if te < ts:
+            raise ValueError("Allocation end time must not precede start time.")
+        if cpu_req < 0.0 or ram_req < 0.0 or hdd_req < 0.0 or bw < 0.0:
+            raise ValueError("Resource requests must be non-negative.")
         nd = self.G.nodes[node]
-        if cpu_req > 0.0:
-            cur_cpu = self._res_query(nd["_cpu_times"], nd["_cpu_values"], ts)
-            self._res_set(nd["_cpu_times"], nd["_cpu_values"], ts, te, cur_cpu - cpu_req)
-            if ram_req and "_ram_times" in nd:
-                cur_ram = self._res_query(nd["_ram_times"], nd["_ram_values"], ts)
-                self._res_set(nd["_ram_times"], nd["_ram_values"], ts, te, cur_ram - ram_req)
-            if hdd_req and "_hdd_times" in nd:
-                cur_hdd = self._res_query(nd["_hdd_times"], nd["_hdd_values"], ts)
-                self._res_set(nd["_hdd_times"], nd["_hdd_values"], ts, te, cur_hdd - hdd_req)
-        adj = self.G._adj
-        for i in range(len(path) - 1):
-            e = adj[path[i]][path[i + 1]]
-            cur_bw = self._res_query(e["_bw_times"], e["_bw_values"], ts)
-            self._res_set(e["_bw_times"], e["_bw_values"], ts, te, cur_bw - bw)
+        host_start = route_end
+        host_interval = (host_start, te) if te > host_start else None
+        if te < host_start:
+            raise ValueError("Allocation end time precedes host arrival.")
+        if host_interval and cpu_req > 0.0:
+            if self._res_interval_min(nd["_cpu_times"], nd["_cpu_values"], *host_interval) + 1e-9 < cpu_req:
+                raise ValueError("CPU overcommit: insufficient host capacity.")
+        if host_interval and ram_req > 0.0:
+            if "_ram_times" not in nd or self._res_interval_min(nd["_ram_times"], nd["_ram_values"], *host_interval) + 1e-9 < ram_req:
+                raise ValueError("RAM overcommit: insufficient host capacity.")
+        if host_interval and hdd_req > 0.0:
+            if "_hdd_times" not in nd or self._res_interval_min(nd["_hdd_times"], nd["_hdd_values"], *host_interval) + 1e-9 < hdd_req:
+                raise ValueError("HDD overcommit: insufficient host capacity.")
+        for u, v, link_start, link_end in link_intervals:
+            e = adj[u][v]
+            if self._res_interval_min(e["_bw_times"], e["_bw_values"], link_start, link_end) + 1e-9 < bw:
+                raise ValueError("Bandwidth overcommit: insufficient link capacity.")
+        updates = []
+        if host_interval:
+            if cpu_req > 0.0:
+                updates.append((nd["_cpu_times"], nd["_cpu_values"], *host_interval, cpu_req))
+            if ram_req > 0.0:
+                updates.append((nd["_ram_times"], nd["_ram_values"], *host_interval, ram_req))
+            if hdd_req > 0.0:
+                updates.append((nd["_hdd_times"], nd["_hdd_values"], *host_interval, hdd_req))
+        for u, v, link_start, link_end in link_intervals:
+            e = adj[u][v]
+            if bw > 0.0:
+                updates.append((e["_bw_times"], e["_bw_values"], link_start, link_end, bw))
+        staged = {}
+        for times, values, start, end, amount in updates:
+            key = id(times)
+            if key not in staged:
+                staged[key] = (times, values, times.copy(), values.copy())
+            _, _, simulated_times, simulated_values = staged[key]
+            current = self._res_query(simulated_times, simulated_values, start)
+            self._res_set(simulated_times, simulated_values, start, end, current - amount)
+        for times, values, simulated_times, simulated_values in staged.values():
+            times[:] = simulated_times
+            values[:] = simulated_values
         if len(path) > 1:
             self._load_std_cache = None
         self._res_version += 1
@@ -376,38 +484,42 @@ class NFVEnvironment:
 
     def _schedule_operation_releases(
         self, allocations: List[Tuple], t_start: float, sfc: Optional[SFCRequest] = None
-    ):
+    ) -> float:
         adj = self.G._adj
-        nodes_data = self.G.nodes
-        vnf_iter = iter(sfc.vnf_sequence) if sfc is not None else iter(())
         t = float(t_start)
-        cpu_events = []
-        link_paths_bw = []
+        latest_release = t
         for item in allocations:
-            node, path, cpu_req, bw, ram_req, hdd_req, _, _ = self._unpack_alloc(item)
-            if len(path) > 1:
-                link_delay = sum(adj[path[i]][path[i + 1]].get("delay", 0.0) for i in range(len(path) - 1))
-                t += link_delay
-                link_paths_bw.append((tuple(path), bw))
-            if cpu_req > 0.0:
-                proc = nodes_data[node].get("proc_delay", 0.0)
-                vnf_d = 0.0
-                try:
-                    vnf_d = next(vnf_iter).delay_at(node)
-                except StopIteration:
-                    pass
-                finish_serve = t + proc + vnf_d
-                cpu_events.append((finish_serve, node, cpu_req, ram_req, hdd_req))
-                t = finish_serve
-        pipeline_end = t
-        for path_tup, bw in link_paths_bw:
-            ctr = self._op_counter
-            heapq.heappush(self._op_heap, (pipeline_end, ctr, ("link", path_tup, bw)))
-            self._op_counter += 1
-        for finish_serve, node, cpu_req, ram_req, hdd_req in cpu_events:
-            ctr = self._op_counter
-            heapq.heappush(self._op_heap, (finish_serve, ctr, ("cpu", node, cpu_req, ram_req, hdd_req)))
-            self._op_counter += 1
+            node, path, cpu_req, bw, ram_req, hdd_req, alloc_start, alloc_end = self._unpack_alloc(item)
+            allocation_start = t if alloc_start is None else float(alloc_start)
+            route_start = allocation_start
+            route_end = route_start
+            for i in range(len(path) - 1):
+                u, v = path[i], path[i + 1]
+                route_end += float(adj[u][v].get("delay", 0.0))
+                if route_end > route_start:
+                    ctr = self._op_counter
+                    heapq.heappush(self._op_heap, (route_end, ctr, ("link", (u, v), bw)))
+                    self._op_counter += 1
+                    latest_release = max(latest_release, route_end)
+                route_start = route_end
+            host_resources = cpu_req > 0.0 or ram_req > 0.0 or hdd_req > 0.0
+            finish_serve = route_end
+            if host_resources:
+                proc_delay = float(self.G.nodes[node].get("proc_delay", 0.0))
+                finish_serve = (
+                    allocation_start + max(1.0, route_end - allocation_start + proc_delay)
+                    if alloc_end is None
+                    else float(alloc_end)
+                )
+                ctr = self._op_counter
+                heapq.heappush(
+                    self._op_heap,
+                    (finish_serve, ctr, ("host", node, cpu_req, ram_req, hdd_req)),
+                )
+                self._op_counter += 1
+                latest_release = max(latest_release, finish_serve)
+            t = max(t, finish_serve)
+        return latest_release
 
     def compute_embedding_delay(
         self, allocations: List[Tuple], sfc: Optional[SFCRequest] = None
@@ -434,9 +546,22 @@ class NFVEnvironment:
         while self._op_heap and self._op_heap[0][0] <= t_float:
             heapq.heappop(self._op_heap)
             changed = True
-        self.active_embeddings = [a for a in self.active_embeddings if a["deadline"] > self.t]
+        self.active_embeddings = [
+            a for a in self.active_embeddings
+            if a.get("release_time", a["deadline"]) > self.t
+        ]
         if changed:
             self._load_std_cache = None
+
+    def drain_pending_operations(self):
+        release_times = [float(item[0]) for item in self._op_heap]
+        release_times.extend(
+            float(item.get("release_time", item["deadline"]))
+            for item in self.active_embeddings
+        )
+        if release_times:
+            self.t = max(float(self.t), max(release_times))
+        self._release_expired_active_sfcs()
 
     def _get_obs(self, t: Optional[float] = None) -> Dict[str, Any]:
         q_t = self.t if t is None else float(t)
@@ -511,7 +636,12 @@ class NFVEnvironment:
         )
 
     def build_ll_mask(
-        self, cpu_req: float, ram_req: float = 0.0, hdd_req: float = 0.0, t: float = None
+        self,
+        cpu_req: float,
+        ram_req: float = 0.0,
+        hdd_req: float = 0.0,
+        t: float = None,
+        t_end: Optional[float] = None,
     ) -> np.ndarray:
         mask = np.zeros(self.G.number_of_nodes(), dtype=bool)
         t = self.t if t is None else t
@@ -519,11 +649,31 @@ class NFVEnvironment:
             u for u, nd in self.G.nodes(data=True) if nd.get("is_function_node", False)
         ]
         for u in nodes_iter:
-            if self.get_node_cpu_free(u, t) < cpu_req:
+            nd = self.G.nodes[u]
+            cpu_free = (
+                self._res_query(nd["_cpu_times"], nd["_cpu_values"], t)
+                if t_end is None
+                else self._res_interval_min(nd["_cpu_times"], nd["_cpu_values"], t, t_end)
+            )
+            if cpu_free + 1e-9 < cpu_req:
                 continue
-            if ram_req > 0.0 and self.get_node_ram_free(u, t) < ram_req:
+            if ram_req > 0.0 and (
+                "_ram_times" not in nd
+                or (
+                    self._res_query(nd["_ram_times"], nd["_ram_values"], t)
+                    if t_end is None
+                    else self._res_interval_min(nd["_ram_times"], nd["_ram_values"], t, t_end)
+                ) + 1e-9 < ram_req
+            ):
                 continue
-            if hdd_req > 0.0 and self.get_node_hdd_free(u, t) < hdd_req:
+            if hdd_req > 0.0 and (
+                "_hdd_times" not in nd
+                or (
+                    self._res_query(nd["_hdd_times"], nd["_hdd_values"], t)
+                    if t_end is None
+                    else self._res_interval_min(nd["_hdd_times"], nd["_hdd_values"], t, t_end)
+                ) + 1e-9 < hdd_req
+            ):
                 continue
             mask[u] = True
         return mask
@@ -536,23 +686,30 @@ class NFVEnvironment:
         for item in allocations:
             node, path, cpu_req, bw, ram_req, hdd_req, t_start, t_end = self._unpack_alloc(item)
             ts = float(self.t) if t_start is None else float(t_start)
-            if t_end is None:
-                path_d = sum(adj[path[i]][path[i + 1]].get("delay", 0.0) for i in range(len(path) - 1)) if len(path) > 1 else 0.0
-                proc_d = nodes[node].get("proc_delay", 0.0) if cpu_req > 0.0 else 0.0
-                te = ts + max(1.0, path_d + proc_d)
-            else:
-                te = float(t_end)
-            if cpu_req > 0.0:
-                nd = nodes[node]
-                self._release_resource_timeline(nd["_cpu_times"], nd["_cpu_values"], ts, te, cpu_req)
-                if ram_req and "_ram_times" in nd:
-                    self._release_resource_timeline(nd["_ram_times"], nd["_ram_values"], ts, te, ram_req)
-                if hdd_req and "_hdd_times" in nd:
-                    self._release_resource_timeline(nd["_hdd_times"], nd["_hdd_values"], ts, te, hdd_req)
+            route_end = ts
             for i in range(len(path) - 1):
                 u, v = path[i], path[i + 1]
                 e = adj[u][v]
-                self._release_bw_timeline(e["_bw_times"], e["_bw_values"], ts, te, bw)
+                link_end = route_end + float(e.get("delay", 0.0))
+                if link_end > route_end:
+                    self._release_bw_timeline(e["_bw_times"], e["_bw_values"], route_end, link_end, bw)
+                route_end = link_end
+            if t_end is None:
+                proc_d = nodes[node].get("proc_delay", 0.0) if cpu_req > 0.0 else 0.0
+                te = ts + max(1.0, route_end - ts + proc_d)
+            else:
+                te = float(t_end)
+            if te < route_end:
+                raise ValueError("Allocation end time precedes host arrival during rollback.")
+            host_start = route_end
+            if te > host_start:
+                nd = nodes[node]
+                if cpu_req > 0.0:
+                    self._release_resource_timeline(nd["_cpu_times"], nd["_cpu_values"], host_start, te, cpu_req)
+                if ram_req > 0.0 and "_ram_times" in nd:
+                    self._release_resource_timeline(nd["_ram_times"], nd["_ram_values"], host_start, te, ram_req)
+                if hdd_req > 0.0 and "_hdd_times" in nd:
+                    self._release_resource_timeline(nd["_hdd_times"], nd["_hdd_values"], host_start, te, hdd_req)
         self._load_std_cache = None
         self._res_version += 1
         self._obs_cache = None
@@ -587,8 +744,16 @@ class NFVEnvironment:
         return total
 
     def commit_sfc(self, sfc: SFCRequest, allocations: List[Tuple], deploy_cost: float = 0.0):
-        self._schedule_operation_releases(allocations, float(self.t), sfc=sfc)
-        self.active_embeddings.append({"sfc_id": sfc.sfc_id, "deadline": sfc.deadline})
+        release_time = self._schedule_operation_releases(
+            allocations, float(self.t), sfc=sfc
+        )
+        self.active_embeddings.append(
+            {
+                "sfc_id": sfc.sfc_id,
+                "deadline": sfc.deadline,
+                "release_time": release_time,
+            }
+        )
         self.accepted += 1
         self.total_attempted += 1
         self.total_deploy_cost += deploy_cost
@@ -630,7 +795,12 @@ class NFVEnvironment:
                     if self._op_heap:
                         candidates.append(self._op_heap[0][0])
                     if self.active_embeddings:
-                        candidates.append(float(min(e["deadline"] for e in self.active_embeddings)))
+                        candidates.append(
+                            float(min(
+                                e.get("release_time", e["deadline"])
+                                for e in self.active_embeddings
+                            ))
+                        )
                     if candidates:
                         next_t = min(candidates)
                         if next_t > self.t:
@@ -643,7 +813,10 @@ class NFVEnvironment:
         else:
             self.t = float(math.floor(self.t) + 1)
             self._release_expired_active_sfcs()
-            if int(self.t) % self.cfg.sfc.arrival_interval == 0:
+            if (
+                self.t < self.cfg.train.episode_horizon
+                and int(self.t) % self.cfg.sfc.arrival_interval == 0
+            ):
                 self._arrive_sfcs_random()
             else:
                 self._purge_expired_queue()

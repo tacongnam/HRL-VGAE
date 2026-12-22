@@ -6,7 +6,13 @@ from .graph_generator import (
     get_node_features,
 )
 from .dijkstra import custom_dijkstra, compute_path_cost_delay, compute_load_std
-from .deploy_cost import total_deploy_cost, deploy_cost_breakdown
+from .deploy_cost import (
+    total_deploy_cost,
+    deploy_cost_breakdown,
+    normalize_cost,
+    scenario_cost_reference_bounds,
+    cost_reference_bounds_for_paths,
+)
 from .pareto import (
     dominates,
     non_dominated,
@@ -44,6 +50,9 @@ __all__ = [
     "compute_load_std",
     "total_deploy_cost",
     "deploy_cost_breakdown",
+    "normalize_cost",
+    "scenario_cost_reference_bounds",
+    "cost_reference_bounds_for_paths",
     "dominates",
     "non_dominated",
     "compute_hypervolume",

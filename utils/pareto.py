@@ -282,11 +282,6 @@ class ParetoScalarizer:
     def w_cost(self, value: float):
         self.controller.set_weight(1.0 - float(value))
 
-    def sample_weight(self) -> Tuple[float, float]:
-        """Continuous uniform sampling within [w_min, w_max] (no discrete bins)."""
-        w = random.uniform(self.controller.w_min, self.controller.w_max)
-        return w, 1.0 - w
-
     def update_utopia(self, r_accept: float, r_cost: float):
         m = self.cfg.pareto.utopia_momentum
         self.utopia_accept = (
@@ -334,11 +329,17 @@ class ParetoScalarizer:
         q = np.asarray(q_vecs, dtype=np.float64)
         if q.ndim == 1:
             q = q.reshape(1, -1)
+        if q.shape[1] != 2:
+            raise ValueError("Chebyshev scalarization requires 2D reward vectors.")
         w = np.asarray(pareto_w, dtype=np.float64).reshape(1, 2)
         z_star = np.array([1.0, 1.0], dtype=np.float64) if utopia is None else np.asarray(utopia, dtype=np.float64)
         z_nad = np.array([-1.0, -1.0], dtype=np.float64) if nadir is None else np.asarray(nadir, dtype=np.float64)
+        z_star = np.maximum(z_star, np.max(q, axis=0))
+        z_nad = np.minimum(z_nad, np.min(q, axis=0))
         denom = np.maximum(eps, z_star - z_nad)
-        delta = w * (z_star - q) / denom
+        q_normalized = (q - z_nad) / denom
+        utopia_normalized = (z_star - z_nad) / denom
+        delta = w * (utopia_normalized - q_normalized)
         return -(np.max(delta, axis=1) + rho * np.sum(delta, axis=1))
 
     def chebyshev_scalarize_q(self, q_vecs: np.ndarray, pareto_w: np.ndarray) -> np.ndarray:
@@ -388,6 +389,15 @@ class ParetoScalarizer:
                 state["controller"],
                 override_mode=override_mode,
             )
+        elif any(key in state for key in (
+            "w_acc",
+            "w_cost",
+            "theta",
+            "ar_history",
+            "cost_history",
+            "history",
+        )):
+            self.controller.load_state_dict(state, override_mode=override_mode)
         elif override_mode is not None:
             self.controller.mode = override_mode
 

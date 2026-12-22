@@ -1,5 +1,7 @@
 import argparse
+import copy
 import csv
+import glob
 import json
 import os
 import random
@@ -22,9 +24,14 @@ from config import Config
 from data import parse_episode
 from env import NFVEnvironment
 from models import MNVGAE
+from experiment_config import load_experiment_config, resolve_checkpoint, resolve_scenario
 from scripts.evaluate import _freeze_module, _load_checkpoint, _resolve_device
 from scripts.train import run_episode, set_seeds
-from utils import AdaptivePreferenceController, ParetoScalarizer
+from utils import (
+    AdaptivePreferenceController,
+    ParetoScalarizer,
+    cost_reference_bounds_for_paths,
+)
 
 TOPOLOGIES = ("NSF", "CONUS", "COGENT")
 DISTRIBUTIONS = ("Uniform", "Rural", "Urban", "Centers")
@@ -58,13 +65,22 @@ def resolve_scenario_path(
     topology: str,
     distribution: str,
     workload: str,
-    testcase_dir: str = "data/testcase",
+    testcase_dir: str = "data/test",
     scenario_file: str = "",
 ) -> str:
     if scenario_file:
         return scenario_file
-    key = f"{topology.lower()}_{distribution.lower()}_{workload.lower()}"
-    return os.path.join(_ROOT, testcase_dir, f"{key}.json")
+    scenario_dir = os.path.join(
+        _ROOT,
+        testcase_dir,
+        topology.lower(),
+        distribution.lower(),
+        workload.lower(),
+    )
+    matches = sorted(glob.glob(os.path.join(scenario_dir, "episode_*.json")))
+    if not matches:
+        raise FileNotFoundError(f"No evaluation episode files found in {scenario_dir}")
+    return matches[0]
 
 
 def _compute_adaptation_metrics(
@@ -99,12 +115,24 @@ def _select_validation_weight(
     checkpoint: str,
     cfg: Config,
     device: torch.device,
+    allow_legacy_metadata: bool = False,
     candidates: Tuple[float, ...] = (0.1, 0.3, 0.5, 0.7, 0.9),
 ) -> float:
     if not val_episode_path or not os.path.isfile(val_episode_path):
         raise FileNotFoundError("Fixed-Validation requires a valid --val-file.")
-    vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(checkpoint, cfg, device, reset_weight=False)
+    vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
+        checkpoint,
+        cfg,
+        device,
+        reset_weight=False,
+        evaluation_paths=[val_episode_path],
+        evaluation_role="validation",
+        allow_legacy_metadata=allow_legacy_metadata,
+    )
     G, reqs, _, topo_id = parse_episode(val_episode_path)
+    cost_bounds = cost_reference_bounds_for_paths([val_episode_path], cfg)[
+        str(Path(val_episode_path).resolve())
+    ]
     best_w, best_score = 0.5, -1e18
     with torch.no_grad():
         for w in candidates:
@@ -116,6 +144,7 @@ def _select_validation_weight(
             st = run_episode(
                 env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
                 train=False, fixed_weight=(w, 1.0 - w),
+                cost_reference_bounds=cost_bounds,
             )
             ar = float(st["acceptance_ratio"])
             cpa = float(st["avg_cost_per_accepted"])
@@ -140,11 +169,13 @@ def _run_single_method_eval(
     window_size: int = 50,
     reset_weight: bool = False,
     ablated_component: str = "",
+    checkpoint_ablation: Optional[str] = None,
+    allow_legacy_metadata: bool = False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     cfg_run = Config()
     cfg_run.network = cfg.network
     cfg_run.sfc = cfg.sfc
-    cfg_run.vgae = cfg.vgae
+    cfg_run.vgae = copy.deepcopy(cfg.vgae)
     cfg_run.qnet = cfg.qnet
     cfg_run.reward = cfg.reward
     cfg_run.deploy_cost = cfg.deploy_cost
@@ -158,30 +189,22 @@ def _run_single_method_eval(
 
     set_seeds(DEFAULT_SEED)
 
-    if checkpoint and os.path.isfile(checkpoint) and ablation_mode not in (
-        "DefaultBaseline", "Greedy", "Random-Fit", "Random-HL", "GreedyFIFO", "FIFO-HL"
-    ):
-        try:
-            vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
-                checkpoint,
-                cfg_run,
-                device,
-                reset_weight=reset_weight,
-                override_mode=cfg_run.pareto.controller_mode,
-            )
-            ckpt_used = checkpoint
-        except ValueError:
-            controller = AdaptivePreferenceController(cfg_run.pareto, seed=DEFAULT_SEED, validate_targets=False)
-            scalarizer = ParetoScalarizer(cfg_run, controller=controller)
-            vgae = MNVGAE(cfg_run).to(device)
-            hl_agent = HLAgent(cfg_run, device, scalarizer=scalarizer)
-            ll_agent = LLAgent(cfg_run, device, scalarizer=scalarizer)
-            _freeze_module(vgae)
-            _freeze_module(hl_agent.q_net)
-            _freeze_module(ll_agent.q_net)
-            hl_agent.epsilon = 0.0
-            ll_agent.epsilon = 0.0
-            ckpt_used = "untrained_arch_ablation"
+    if ablation_mode not in ("DefaultBaseline", "Greedy"):
+        if not checkpoint:
+            raise FileNotFoundError("A checkpoint is required for non-heuristic experiment modes.")
+        if not os.path.isfile(checkpoint):
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
+        vgae, hl_agent, ll_agent, scalarizer = _load_checkpoint(
+            checkpoint,
+            cfg_run,
+            device,
+            reset_weight=reset_weight,
+            override_mode=cfg_run.pareto.controller_mode,
+            expected_ablation=checkpoint_ablation,
+            evaluation_paths=[scenario_path],
+            allow_legacy_metadata=allow_legacy_metadata,
+        )
+        ckpt_used = checkpoint
     else:
         controller = AdaptivePreferenceController(cfg_run.pareto, seed=DEFAULT_SEED, validate_targets=False)
         scalarizer = ParetoScalarizer(cfg_run, controller=controller)
@@ -196,8 +219,17 @@ def _run_single_method_eval(
         ckpt_used = checkpoint if checkpoint else "heuristic_baseline"
 
     G, reqs, _, topo_id = parse_episode(scenario_path)
+    cost_bounds = cost_reference_bounds_for_paths([scenario_path], cfg_run)[
+        str(Path(scenario_path).resolve())
+    ]
     env = NFVEnvironment(cfg_run)
     env.reset(G, reqs, topology_id=topo_id)
+    if hasattr(scalarizer.controller, "reset_state"):
+        scalarizer.controller.reset_state(trace_id=os.path.basename(scenario_path))
+    else:
+        scalarizer.controller.reset_to_initial()
+    if fixed_weight is not None:
+        scalarizer.controller.set_weight(float(fixed_weight[0]))
 
     t0 = time.perf_counter()
     with torch.no_grad():
@@ -207,6 +239,7 @@ def _run_single_method_eval(
             fixed_weight=fixed_weight,
             online_adaptation=online_adaptation,
             adaptation_window_size=window_size,
+            cost_reference_bounds=cost_bounds,
         )
     exec_time = time.perf_counter() - t0
 
@@ -237,6 +270,9 @@ def _run_single_method_eval(
         "acceptance_ratio": float(stats["acceptance_ratio"]),
         "total_deploy_cost": total_cost,
         "cost_per_accepted": float(cpa) if cpa is not None else 0.0,
+        "normalized_cost": stats["normalized_cost"],
+        "cost_reference_min": stats["cost_reference_min"],
+        "cost_reference_max": stats["cost_reference_max"],
         "generated_requests": generated,
         "accepted_requests": accepted,
         "rejected_requests": rejected,
@@ -257,8 +293,13 @@ def _write_csv(path: str, rows: List[Dict[str, Any]]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     if not rows:
         return
+    fieldnames: List[str] = []
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
     with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=fieldnames, restval="")
         w.writeheader()
         w.writerows(rows)
 
@@ -284,13 +325,21 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
         is_target_mode = cfg.pareto.controller_mode in ("target_feedback", "operational_feedback")
         if is_target_mode and (cfg.pareto.target_ar is None or cfg.pareto.cost_budget is None):
             raise ValueError("target_feedback mode requires --target-ar and --cost-budget.")
-        val_w = _select_validation_weight(args.val_file, args.checkpoint, cfg, device) if args.val_file else 0.5
+        val_w = (
+            _select_validation_weight(
+                args.val_file,
+                args.checkpoint,
+                cfg,
+                device,
+                allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
+            )
+            if args.val_file else 0.5
+        )
         variants = [
             ("Fixed-0.5", "fixed", (0.5, 0.5), False, args.window_size),
             ("Fixed-Validation", "fixed", (val_w, 1.0 - val_w), False, args.window_size),
             ("Adaptive-Heuristic", "adaptive", None, True, args.window_size),
             ("Adaptive-Old", "ar_only", None, True, args.window_size),
-            ("Random-Continuous", "random_continuous", None, True, args.window_size),
         ]
         if is_target_mode:
             variants.append(("Target-Feedback", "target_feedback", None, True, args.window_size))
@@ -307,6 +356,8 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
                 online_adaptation=online_adapt,
                 window_size=win_sz,
                 reset_weight=(name in ("Fixed-0.5", "Adaptive-Heuristic")),
+                checkpoint_ablation="HRL-VGAE",
+                allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
             )
             rows.append(row)
             for wl_rec in wlogs:
@@ -323,16 +374,42 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
             ("No-Preference-State", "HRL-noPref", "Preference vector removed from policy state"),
         ]
         for name, abl_mode, comp in arch_variants:
+            variant_checkpoint = args.checkpoint
+            checkpoint_ablation = "HRL-VGAE"
+            if abl_mode == "HRL-MLP":
+                checkpoint_ablation = "HRL-MLP"
+                if getattr(args, "checkpoint_template", ""):
+                    variant_checkpoint = args.checkpoint_template.format(
+                        topology=args.topology.lower(),
+                        distribution=args.distribution.lower(),
+                        workload=args.workload.lower(),
+                        scenario=scen_id,
+                        ablation=abl_mode,
+                    )
+                elif not getattr(
+                    args,
+                    "checkpoint_explicit",
+                    args.checkpoint is not None,
+                ):
+                    variant_checkpoint = resolve_checkpoint(
+                        load_experiment_config(),
+                        args.topology,
+                        args.distribution,
+                        args.workload,
+                        abl_mode,
+                    )
             row, wlogs = _run_single_method_eval(
                 method_name=name,
                 ablation_mode=abl_mode,
                 scenario_path=scen_path,
-                checkpoint=args.checkpoint,
+                checkpoint=variant_checkpoint,
                 cfg=cfg,
                 device=device,
                 online_adaptation=args.online_adaptation,
                 window_size=args.window_size,
                 ablated_component=comp,
+                checkpoint_ablation=checkpoint_ablation,
+                allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
             )
             rows.append(row)
             for wl_rec in wlogs:
@@ -352,13 +429,14 @@ def run_single_scenario_study(args, cfg: Config, device: torch.device) -> str:
                 method_name=name,
                 ablation_mode=abl_mode,
                 scenario_path=scen_path,
-                
                 checkpoint=args.checkpoint,
                 cfg=cfg,
                 device=device,
                 fixed_weight=fixed_w,
                 online_adaptation=online_adapt,
                 window_size=args.window_size,
+                checkpoint_ablation="HRL-VGAE",
+                allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
             )
             rows.append(row)
             for wl_rec in wlogs:
@@ -428,6 +506,7 @@ def run_full_36_evaluation(args, cfg: Config, device: torch.device) -> str:
             online_adaptation=args.online_adaptation,
             window_size=args.window_size,
             reset_weight=(cfg.pareto.controller_mode == "adaptive" and args.online_adaptation),
+            allow_legacy_metadata=getattr(args, "allow_legacy_checkpoint", False),
         )
         row["topology"] = topo
         row["distribution"] = dist
@@ -470,7 +549,8 @@ def main():
     parser.add_argument("--scenario-id", type=str, default="0")
     parser.add_argument("--scenario-file", type=str, default="")
     parser.add_argument("--val-file", type=str, default="")
-    parser.add_argument("--checkpoint", type=str, default="checkpoints/cogent_uniform_normal.pt")
+    parser.add_argument("--checkpoint", type=str, default=None)
+    parser.add_argument("--allow-legacy-checkpoint", action="store_true")
     parser.add_argument("--checkpoint-template", type=str, default="")
     parser.add_argument("--results-dir", type=str, default="results")
     parser.add_argument("--ablation", type=str, default="HRL-VGAE")
@@ -478,7 +558,7 @@ def main():
         "--controller-mode",
         type=str,
         default="adaptive",
-        choices=["adaptive", "target_feedback", "operational_feedback", "ar_only", "fixed", "random_continuous"],
+        choices=["adaptive", "target_feedback", "operational_feedback", "ar_only", "fixed"],
     )
     parser.add_argument("--online-adaptation", action="store_true")
     parser.add_argument("--window-size", type=int, default=50)
@@ -489,6 +569,31 @@ def main():
     parser.add_argument("--deadband", type=float, default=0.05)
     parser.add_argument("--chebyshev-rho", type=float, default=0.05)
     args = parser.parse_args()
+
+    experiment_config = load_experiment_config()
+    topology, distribution, workload = resolve_scenario(
+        experiment_config,
+        args.topology,
+        args.distribution,
+        args.workload,
+    )
+    args.topology = topology
+    args.distribution = distribution
+    args.workload = workload
+    args.checkpoint_explicit = args.checkpoint is not None
+    if args.checkpoint is None:
+        checkpoint_ablation = (
+            "HRL-VGAE"
+            if args.mode == "single_scenario"
+            else args.ablation
+        )
+        args.checkpoint = resolve_checkpoint(
+            experiment_config,
+            topology,
+            distribution,
+            workload,
+            checkpoint_ablation,
+        )
 
     cfg = Config()
     cfg.pareto.controller_mode = args.controller_mode

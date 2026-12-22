@@ -15,6 +15,17 @@ def _query_sparse(times: list[float], values: list[float], t: float) -> float:
     return values[idx]
 
 
+def _query_interval_min(
+    times: list[float], values: list[float], t_start: float, t_end: float
+) -> float:
+    minimum = _query_sparse(times, values, t_start)
+    if t_end > t_start:
+        for boundary in times:
+            if t_start < boundary < t_end:
+                minimum = min(minimum, _query_sparse(times, values, boundary))
+    return minimum
+
+
 def custom_dijkstra(
     G: nx.Graph,
     source: int,
@@ -23,10 +34,12 @@ def custom_dijkstra(
     omega_bw: float = 100.0,
     lambda_penalty: float = 1.0,
     t: float = 0.0,
+    t_end: float | None = None,
 ) -> list[int] | None:
     if source == target:
         return [source]
     dist = {source: 0.0}
+    arrival_times = {source: float(t)}
     prev = {source: None}
     heap = [(0.0, source)]
     visited = set()
@@ -34,7 +47,6 @@ def custom_dijkstra(
     adj = G._adj
     heappop = heapq.heappop
     heappush = heapq.heappush
-    bisect_right = bisect.bisect_right
     exp = math.exp
     inf = math.inf
 
@@ -51,7 +63,11 @@ def custom_dijkstra(
                 continue
             times = e["_bw_times"]
             vals = e["_bw_values"]
-            bw_free = vals[-1] if (len(times) == 1 or t >= times[-1]) else vals[max(0, bisect_right(times, t) - 1)]
+            edge_start = arrival_times[u]
+            edge_end = edge_start + float(e["delay"])
+            interval_start = edge_start if t_end is None else float(t)
+            interval_end = edge_end if t_end is None else float(t_end)
+            bw_free = _query_interval_min(times, vals, interval_start, interval_end)
             if bw_free < req_bw:
                 continue
             rho = 1.0 - bw_free / e["bw_total"]
@@ -63,6 +79,7 @@ def custom_dijkstra(
             new_dist = d + w
             if new_dist < dist.get(v, inf):
                 dist[v] = new_dist
+                arrival_times[v] = edge_end
                 prev[v] = u
                 heappush(heap, (new_dist, v))
 
@@ -81,12 +98,17 @@ def compute_path_cost_delay(G: nx.Graph, path: list[int], t: float = 0.0) -> tup
     if p_len < 2:
         return 0.0, 0.0
     cost, delay = 0.0, 0.0
+    current_time = float(t)
     adj = G._adj
     for i in range(p_len - 1):
         e = adj[path[i]][path[i + 1]]
-        bw_free = _query_sparse(e["_bw_times"], e["_bw_values"], t)
+        edge_delay = float(e["delay"])
+        bw_free = _query_interval_min(
+            e["_bw_times"], e["_bw_values"], current_time, current_time + edge_delay
+        )
         cost += 1.0 - bw_free / e["bw_total"]
-        delay += e["delay"]
+        delay += edge_delay
+        current_time += edge_delay
     return float(cost), float(delay)
 
 

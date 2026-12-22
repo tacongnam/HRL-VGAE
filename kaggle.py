@@ -149,6 +149,7 @@ def ensure_shared_test_episodes(
             "--topology", str(tc),
             "--num-episodes", str(NUM_TEST_EPISODES),
             "--infer-cfg",
+            "--scheme", difficulty.lower(),
             "--seed", str(DEFAULT_SEED),
             "--out-dir", str(out_dir),
         ]
@@ -170,6 +171,7 @@ def ensure_shared_test_episodes(
             "--topology", str(tc),
             "--num-episodes", "1",
             "--infer-cfg",
+            "--scheme", difficulty.lower(),
             "--seed", str(DEFAULT_SEED + ep_id),
             "--out-dir", str(tmp_dir),
         ]
@@ -252,10 +254,38 @@ def _compute_cross_mo_for_scans(
         non_dominated_2d_fast,
     ) = _load_pareto_indicators()
 
-    all_costs = [float(r["deploy_cost"]) for rows in scans.values() for r in rows if "deploy_cost" in r]
-    cost_min, cost_max = (min(all_costs), max(all_costs)) if all_costs else (0.0, 1.0)
-    if abs(cost_max - cost_min) < 1e-12:
-        cost_max = cost_min + 1.0
+    all_rows = [r for rows in scans.values() for r in rows]
+    if not all_rows:
+        return {}, None
+    reference_pairs = {
+        (
+            float(r["cost_reference_min"]),
+            float(r["cost_reference_max"]),
+        )
+        for r in all_rows
+        if r.get("cost_reference_min") is not None
+        and r.get("cost_reference_max") is not None
+    }
+    if len(reference_pairs) != 1:
+        raise ValueError(
+            "Cross-method Pareto comparison requires one shared scenario cost reference."
+        )
+    shared_reference = next(iter(reference_pairs))
+    if any(
+        r.get("normalized_cost") is None
+        or r.get("cost_reference_min") is None
+        or r.get("cost_reference_max") is None
+        or (
+            abs(float(r["cost_reference_min"]) - shared_reference[0]) > 1e-12
+            or abs(float(r["cost_reference_max"]) - shared_reference[1]) > 1e-12
+        )
+        for r in all_rows
+    ):
+        raise ValueError(
+            "Cross-method Pareto comparison requires normalized_cost and the same "
+            "scenario reference bounds for every point."
+        )
+    cost_min, cost_max = 0.0, 1.0
 
     hv_ref = np.array([1.1, 1.1])
     ideal = np.array([0.0, 0.0])
@@ -269,10 +299,8 @@ def _compute_cross_mo_for_scans(
         return {}, None
 
     all_ars = [float(r["acc_ratio"]) for rows in scans.values() for r in rows if "acc_ratio" in r]
-    all_raw_costs = [float(r["deploy_cost"]) for rows in scans.values() for r in rows if "deploy_cost" in r]
     min_ar = min(all_ars) if all_ars else 0.0
-    max_c = max(all_raw_costs) if all_raw_costs else cost_max
-    raw_ref = np.array([min_ar - 1e-2, -max_c - 1e-2], dtype=np.float64)
+    raw_ref = np.array([min_ar - 1e-2, -1.01], dtype=np.float64)
 
     ref_front_raw = build_empirical_reference_front(list(all_sets.values()))
     ref_front_norm = (
@@ -301,6 +329,8 @@ def _compute_cross_mo_for_scans(
             "r2": _safe_float(r2),
             "igd_plus": _safe_float(igd) if igd is not None else None,
             "reference_point": ref_point_info,
+            "cost_reference_min": shared_reference[0],
+            "cost_reference_max": shared_reference[1],
         }
 
     return per_exp, ref_point_info
@@ -662,7 +692,18 @@ def _consolidate_and_cleanup(
     if orig_pareto_tmp.is_file():
         with open(orig_pareto_tmp) as f:
             orig_pareto_scan = [
-                {"acc_ratio": r["acc_ratio"], "deploy_cost": r["deploy_cost"]}
+                {
+                    key: r[key]
+                    for key in (
+                        "acc_ratio",
+                        "deploy_cost",
+                        "cost_per_accepted",
+                        "normalized_cost",
+                        "cost_reference_min",
+                        "cost_reference_max",
+                    )
+                    if key in r
+                }
                 for r in json.load(f)
                 if "acc_ratio" in r and "deploy_cost" in r
             ]
@@ -684,7 +725,18 @@ def _consolidate_and_cleanup(
     if pareto_tmp.is_file():
         with open(pareto_tmp) as f:
             pareto_scan = [
-                {"acc_ratio": r["acc_ratio"], "deploy_cost": r["deploy_cost"]}
+                {
+                    key: r[key]
+                    for key in (
+                        "acc_ratio",
+                        "deploy_cost",
+                        "cost_per_accepted",
+                        "normalized_cost",
+                        "cost_reference_min",
+                        "cost_reference_max",
+                    )
+                    if key in r
+                }
                 for r in json.load(f)
                 if "acc_ratio" in r and "deploy_cost" in r
             ]
@@ -769,7 +821,7 @@ def main():
     default_root = Path("/kaggle/working") if is_kaggle else Path(".")
     default_test_root = default_root / "data" / "test" if is_kaggle else Path("data/test")
 
-    parser.add_argument("--testcase-dir", type=str, default="data/testcase")
+    parser.add_argument("--testcase-dir", type=str, default="run/testcase")
     parser.add_argument("--test-root", type=str, default=str(default_test_root))
     parser.add_argument("--results-root", type=str, default=str(default_root / "results"))
     parser.add_argument("--ckpt-root", type=str, default=str(default_root / "checkpoints"))

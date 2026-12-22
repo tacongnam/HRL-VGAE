@@ -339,12 +339,15 @@ def plot_pareto_front(pareto_json: str, out_dir: str, hv_json: str = ""):
         hv = hv_data.get("hypervolume", None)
         rp = hv_data.get("reference_point", {})
         ref_acc = rp.get("acc_ratio", None)
-        ref_cost = -rp.get("neg_deploy_cost", 0.0) if rp else None
+        ref_cost = (
+            -rp.get("neg_normalized_cost", rp.get("neg_deploy_cost", 0.0))
+            if rp else None
+        )
         parts = []
         if hv is not None:
             parts.append(f"HV = {hv:.4f}")
         if ref_acc is not None and ref_cost is not None:
-            parts.append(f"ref = ({ref_acc:.3f}, {ref_cost:.1f})")
+            parts.append(f"ref = ({ref_acc:.3f}, {ref_cost:.3f})")
         if parts:
             ax.text(
                 0.02,

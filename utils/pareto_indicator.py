@@ -13,11 +13,13 @@ def normalize_pareto_objectives(
     # AR is in [0,1]; f1 = 1 - AR
     f1 = 1.0 - pts[:, 0]
     # f2 = normalized cost (minimization)
-    denom = cost_max - cost_min
-    if denom < 1e-12:
+    denom = float(cost_max) - float(cost_min)
+    if denom < 0.0:
+        raise ValueError("cost_max must be >= cost_min.")
+    if denom <= 1e-12:
         f2 = np.zeros(len(pts))
     else:
-        f2 = (pts[:, 1] - cost_min) / denom
+        f2 = np.clip((pts[:, 1] - cost_min) / denom, 0.0, 1.0)
     return np.stack([f1, f2], axis=1)
 
 
@@ -60,7 +62,12 @@ def compute_igd_plus(
 def build_pareto_set_from_scan(scan_results: list) -> np.ndarray:
     if not scan_results:
         return np.empty((0, 2))
-    pts = np.array([[r["acc_ratio"], r["deploy_cost"]] for r in scan_results], dtype=np.float64)
+    if any(r.get("normalized_cost") is None for r in scan_results):
+        raise ValueError("Pareto scans must include normalized_cost from fixed scenario references.")
+    pts = np.array(
+        [[r["acc_ratio"], r["normalized_cost"]] for r in scan_results],
+        dtype=np.float64,
+    )
     pts = np.unique(pts, axis=0)
     # non-dominated: maximize AR, minimize cost -> transform to minimization
     neg_ar = -pts[:, 0]

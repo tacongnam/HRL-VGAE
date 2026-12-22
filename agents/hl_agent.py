@@ -26,6 +26,8 @@ class HLReplayBuffer:
         next_pareto_w,
         done: float,
         valid_action_mask: Optional[np.ndarray] = None,
+        state_ref=None,
+        next_state_ref=None,
     ):
         self.buf.append(
             (
@@ -39,6 +41,8 @@ class HLReplayBuffer:
                 next_pareto_w,
                 done,
                 valid_action_mask,
+                state_ref,
+                next_state_ref,
             )
         )
 
@@ -139,12 +143,66 @@ class HLAgent:
     def store_transition(self, *args, **kwargs):
         self.buffer.push(*args, **kwargs)
 
-    def train_step(self) -> Optional[float]:
+    def train_step(self, refresh_fn=None) -> Optional[float]:
         min_buf = min(self.cfg.qnet.batch_size, self.cfg.qnet.hl_buffer_size // 10)
         if len(self.buffer) < min_buf:
             return None
 
         batch = self.buffer.sample(self.cfg.qnet.batch_size)
+        fields = [transition[:10] for transition in batch]
+        state_refs = [transition[10] if len(transition) > 10 else None for transition in batch]
+        next_refs = [transition[11] if len(transition) > 11 else None for transition in batch]
+        if refresh_fn is not None:
+            if any(
+                state_ref is None
+                or next_ref is None
+                or state_ref.get("graph") is None
+                or next_ref.get("graph") is None
+                for state_ref, next_ref in zip(state_refs, next_refs)
+            ):
+                raise ValueError(
+                    "Replay transition lacks raw graph observations required for VGAE refresh."
+                )
+            contexts = [
+                ref["graph"]
+                for state_ref, next_ref in zip(state_refs, next_refs)
+                for ref in (state_ref, next_ref)
+            ]
+            refreshed = refresh_fn(contexts)
+            for i, state_ref in enumerate(state_refs):
+                z_nodes, z_global = refreshed[
+                    (state_ref["graph"][0].cache_id, state_ref["graph"][1])
+                ]
+                z_globals_i = z_global
+                sfc_feats_i = torch.cat(
+                    (
+                        z_nodes[state_ref["source"]],
+                        z_nodes[state_ref["dest"]],
+                        state_ref["scalars"],
+                    ),
+                    dim=-1,
+                )
+                row = list(fields[i])
+                row[0], row[1] = z_globals_i, sfc_feats_i
+                fields[i] = tuple(row)
+            for i, next_ref in enumerate(next_refs):
+                graph_key = (next_ref["graph"][0].cache_id, next_ref["graph"][1])
+                _, next_z_globals_i = refreshed[graph_key]
+                next_feats_i = [
+                    torch.cat(
+                        (
+                            refreshed[graph_key][0][candidate["source"]],
+                            refreshed[graph_key][0][candidate["dest"]],
+                            candidate["scalars"],
+                        ),
+                        dim=-1,
+                    )
+                    for candidate in next_ref["candidates"]
+                ]
+                row = list(fields[i])
+                row[5], row[6] = next_z_globals_i, next_feats_i
+                fields[i] = tuple(row)
+
         (
             z_globals,
             sfc_feats,
@@ -156,7 +214,7 @@ class HLAgent:
             next_pareto_ws,
             dones,
             valid_masks,
-        ) = zip(*batch)
+        ) = zip(*fields)
 
         self.q_net.train()
         zg_t = torch.stack(z_globals).to(self.device)
@@ -182,11 +240,13 @@ class HLAgent:
                 cursor += m_next
 
         all_cand_np = None
+        online_cand_np = None
         if eval_zg:
             batched_zg = torch.cat(eval_zg, dim=0).to(self.device)
             batched_sf = torch.cat(eval_sf, dim=0).to(self.device)
             batched_pw = torch.cat(eval_pw, dim=0).to(self.device)
             with torch.inference_mode():
+                online_cand_np = self.q_net(batched_zg, batched_sf, batched_pw).cpu().numpy()
                 all_cand_np = self.target_net(batched_zg, batched_sf, batched_pw).cpu().numpy()
 
         pw_next_np_all = torch.stack(next_pareto_ws).detach().cpu().numpy()
@@ -199,14 +259,16 @@ class HLAgent:
                 target_q_vecs[i] = r_vec.astype(np.float32)
             else:
                 cand_np = all_cand_np[st:ed]
+                online_cand = online_cand_np[st:ed]
                 mask = valid_masks[i]
                 if mask is not None and len(mask) == cand_np.shape[0]:
                     cand_np = cand_np[mask]
+                    online_cand = online_cand[mask]
                 if cand_np.shape[0] == 0:
                     target_q_vecs[i] = r_vec.astype(np.float32)
                 else:
                     w_next = pw_next_np_all[i]
-                    cand_scores = self._scalarize_q(cand_np, w_next)
+                    cand_scores = self._scalarize_q(online_cand, w_next)
                     best_next = int(np.argmax(cand_scores))
                     target_q_vecs[i] = (r_vec + self.cfg.qnet.gamma * cand_np[best_next]).astype(np.float32)
 

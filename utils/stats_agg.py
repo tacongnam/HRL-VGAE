@@ -230,6 +230,8 @@ def load_experiment_records(results_root: Path, logs_root: Optional[Path] = None
         metrics = {
             "mean_ar": _finite_or_none(s_metrics.get("mean_ar")),
             "mean_deploy_cost": _finite_or_none(s_metrics.get("mean_deploy_cost")),
+            "mean_cost_per_acc": _finite_or_none(s_metrics.get("mean_cost_per_acc")),
+            "duration_sec": _finite_or_none(sdata.get("duration_sec")),
             "hypervolume": _finite_or_none(s_metrics.get("hypervolume")),
             "hv_normalized": _finite_or_none(s_metrics.get("hv_normalized")),
             "r2": _finite_or_none(s_metrics.get("r2")),
@@ -249,6 +251,11 @@ def load_experiment_records(results_root: Path, logs_root: Optional[Path] = None
             "config_fingerprint": sdata.get("config_fingerprint"),
             "pareto_episode": ec.get("pareto_episode", ""),
             "reference_point": s_metrics.get("reference_point"),
+            "normalization_scope": ec.get("normalization_scope"),
+            "cost_min_used": ec.get("cost_min_used"),
+            "cost_max_used": ec.get("cost_max_used"),
+            "pareto_front_path": ec.get("pareto_front_path"),
+            "log_csv_path": ec.get("log_csv_path"),
             "metrics": metrics,
         })
     return records
@@ -539,6 +546,31 @@ def _wilcoxon_signed_rank(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
     return stat, float(min(1.0, max(0.0, p)))
 
 
+def wilcoxon_holm_pairwise(
+    samples_by_method: Dict[str, Sequence[float]],
+    reference_method: str,
+) -> List[Dict[str, Any]]:
+    """Paired Wilcoxon signed-rank tests against reference_method with Holm correction."""
+    ref = np.asarray(samples_by_method[reference_method], dtype=np.float64)
+    results = []
+    raw_p = []
+    for method, vals in samples_by_method.items():
+        if method == reference_method:
+            continue
+        other = np.asarray(vals, dtype=np.float64)
+        n = min(len(ref), len(other))
+        if n == 0 or np.allclose(ref[:n], other[:n]):
+            stat, p = 0.0, 1.0
+        else:
+            stat, p = _wilcoxon_signed_rank(ref[:n], other[:n])
+        results.append({"method": method, "n_pairs": int(n), "statistic": float(stat), "p_raw": float(p)})
+        raw_p.append(float(p))
+    adj_p = holm_correction(raw_p)
+    for res, ap in zip(results, adj_p):
+        res["p_holm"] = ap
+    return results
+
+# hàm kiểm tra sự khác biệt có ý nghĩa thống kê giữa các phương pháp so với phương pháp tham chiếu bằng cách sử dụng kiểm định Wilcoxon và điều chỉnh Holm-Bonferroni.
 def wilcoxon_holm_pairwise(
     samples_by_method: Dict[str, Sequence[float]],
     reference_method: str,

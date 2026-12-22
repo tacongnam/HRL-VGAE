@@ -1,9 +1,11 @@
 import argparse
+import copy
 import csv as _csv
 import os
 import random
 import sys
 import time
+import uuid
 import warnings
 from pathlib import Path
 
@@ -27,6 +29,7 @@ from config import Config
 from data import discover_episodes, parse_episode
 from env import NFVEnvironment
 from models import MNVGAE
+from experiment_config import load_experiment_config, resolve_checkpoint_output, resolve_scenario
 from utils import (
     AdaptivePreferenceController,
     MetricsTracker,
@@ -36,6 +39,14 @@ from utils import (
     compute_path_cost_delay,
     custom_dijkstra,
     total_deploy_cost,
+    normalize_cost,
+    scenario_cost_reference_bounds,
+    cost_reference_bounds_for_paths,
+)
+from utils.experiment_metadata import (
+    build_checkpoint_metadata,
+    validate_disjoint_splits,
+    validate_checkpoint_compatibility,
 )
 
 DEFAULT_SEED = 42
@@ -77,6 +88,15 @@ def _runtime_env_meta(device: torch.device, seed: int) -> dict:
 
 def encode_graph(vgae, env, device, cfg=None, update_temporal=True, t=None):
     x, ei = env.get_node_features_tensor(device, t=t)
+    if getattr(vgae, "_replay_history", None) is not None:
+        observation_id = (
+            int(getattr(env, "_res_version", 0)),
+            float(env.t if t is None else t),
+        )
+        vgae._last_replay_context = (
+            vgae._replay_history,
+            vgae._replay_history.add(observation_id, x, ei),
+        )
     if cfg is not None and cfg.train.ablation_mode == "HRL-noVGAE":
         n = env.G.number_of_nodes()
         d_z = cfg.vgae.d_latent
@@ -87,8 +107,183 @@ def encode_graph(vgae, env, device, cfg=None, update_temporal=True, t=None):
         return z_nodes, z_global, x, ei, mu, logvar
     vgae.eval()
     with torch.no_grad():
-        z_nodes, z_global, mu, logvar = vgae(x, ei, graph_id=env.topology_id, update_temporal=update_temporal)
+        observation_id = (
+            int(getattr(env, "_res_version", 0)),
+            float(env.t if t is None else t),
+        )
+        z_nodes, z_global, mu, logvar = vgae(
+            x,
+            ei,
+            graph_id=env.topology_id,
+            update_temporal=update_temporal,
+            observation_id=observation_id,
+        )
     return z_nodes.detach(), z_global.detach(), x, ei, mu, logvar
+
+
+class ReplayObservationHistory:
+    def __init__(self, topology_id):
+        self.topology_id = topology_id
+        self.cache_id = uuid.uuid4().hex
+        self.graph_id = ("replay", self.cache_id, topology_id)
+        self.edge_index = None
+        self.snapshots = []
+        self.observation_ids = []
+        self._indices = {}
+
+    def add(self, observation_id, x, edge_index):
+        index = self._indices.get(observation_id)
+        if index is not None:
+            return index
+        if self.edge_index is None:
+            self.edge_index = edge_index.detach().cpu().contiguous()
+        index = len(self.snapshots)
+        self._indices[observation_id] = index
+        self.snapshots.append(x.detach().cpu().contiguous())
+        self.observation_ids.append(observation_id)
+        return index
+
+
+def refresh_replay_embeddings(contexts, vgae, device, cfg):
+    unique_contexts = {
+        (history.cache_id, int(index)): (history, int(index))
+        for history, index in contexts
+        if history is not None and index is not None
+    }
+    if not unique_contexts or cfg.train.ablation_mode == "HRL-noVGAE":
+        return {}
+
+    cache = vgae._replay_embedding_cache
+    version = vgae._encoder_version
+    max_indices = {}
+    histories = {}
+    for history, index in unique_contexts.values():
+        history_key = history.cache_id
+        histories[history_key] = history
+        max_indices[history_key] = max(max_indices.get(history_key, -1), index)
+
+    refreshed = {}
+    missing = []
+    for history, index in unique_contexts.values():
+        history_key = history.cache_id
+        cache_key = (history_key, index, version)
+        cached = cache.get(cache_key)
+        if cached is None:
+            missing.append((history_key, index))
+        else:
+            cache.move_to_end(cache_key)
+            refreshed[(history_key, index)] = cached[:2]
+    if not missing:
+        return refreshed
+
+    was_training = vgae.training
+    saved_temporal = None
+    if getattr(vgae, "temporal_enabled", False):
+        saved_temporal = (
+            vgae._graph_states.copy(),
+            vgae._graph_observation_keys.copy(),
+            vgae._graph_previous_states.copy(),
+        )
+        vgae._graph_states = {}
+        vgae._graph_observation_keys = {}
+        vgae._graph_previous_states = {}
+    vgae.eval()
+    try:
+        with torch.no_grad():
+            for history_key, history in histories.items():
+                edge_index = history.edge_index.to(device)
+                graph_id = history.graph_id
+                temporal = getattr(vgae, "temporal_enabled", False)
+                start_index = 0
+                if temporal:
+                    cached_prefixes = [
+                        index for index in range(max_indices[history_key] + 1)
+                        if (history_key, index, version) in cache
+                    ]
+                    if cached_prefixes:
+                        start_index = max(cached_prefixes) + 1
+                        prefix = max(cached_prefixes)
+                        prefix_data = cache[(history_key, prefix, version)]
+                        vgae._graph_states[graph_id] = prefix_data[2].to(device)
+                        vgae._graph_observation_keys[graph_id] = prefix
+                        if prefix_data[3] is not None:
+                            vgae._graph_previous_states[graph_id] = prefix_data[3].to(device)
+                for index in range(start_index, max_indices[history_key] + 1):
+                    cache_key = (history_key, index, version)
+                    cached = cache.get(cache_key)
+                    if cached is not None:
+                        z_nodes, z_global, temporal_state, previous_state = cached
+                        if temporal:
+                            vgae._graph_states[graph_id] = temporal_state.to(device)
+                            vgae._graph_observation_keys[graph_id] = index
+                            if previous_state is not None:
+                                vgae._graph_previous_states[graph_id] = previous_state.to(device)
+                    else:
+                        z_nodes, z_global, _, _ = vgae(
+                            history.snapshots[index].to(device),
+                            edge_index,
+                            graph_id=graph_id,
+                            observation_id=index,
+                            update_temporal=True,
+                            norm_graph_id=history.topology_id,
+                        )
+                        temporal_state = (
+                            vgae._graph_states[graph_id].detach().cpu()
+                            if temporal else None
+                        )
+                        previous_state = (
+                            vgae._graph_previous_states.get(graph_id)
+                            if temporal else None
+                        )
+                        previous_state = (
+                            previous_state.detach().cpu()
+                            if previous_state is not None else None
+                        )
+                        cached = (
+                            z_nodes.detach().cpu(),
+                            z_global.detach().cpu(),
+                            temporal_state,
+                            previous_state,
+                        )
+                        cache[cache_key] = cached
+                        cache.move_to_end(cache_key)
+                    context_key = (history_key, index)
+                    if context_key in unique_contexts:
+                        refreshed[context_key] = cached[:2]
+        while len(cache) > 4096:
+            cache.popitem(last=False)
+    finally:
+        if saved_temporal is not None:
+            (
+                vgae._graph_states,
+                vgae._graph_observation_keys,
+                vgae._graph_previous_states,
+            ) = saved_temporal
+        vgae.train(was_training)
+    return refreshed
+
+
+def refresh_online_temporal_history(history, vgae, device):
+    if history is None or not getattr(vgae, "temporal_enabled", False):
+        return None
+    was_training = vgae.training
+    vgae.eval()
+    vgae.reset_temporal_state(history.topology_id)
+    edge_index = history.edge_index.to(device)
+    output = None
+    try:
+        with torch.no_grad():
+            for index, x_cpu in enumerate(history.snapshots):
+                output = vgae(
+                    x_cpu.to(device),
+                    edge_index,
+                    graph_id=history.topology_id,
+                    observation_id=history.observation_ids[index],
+                    update_temporal=True,
+                )
+    finally:
+        vgae.train(was_training)
+    return output
 
 
 def build_vnf_feature(vnf, cfg, device, env=None):
@@ -118,21 +313,57 @@ def _compute_recon_loss_sampled(z_nodes, edge_index, num_nodes, neg_ratio, devic
         return torch.tensor(0.0, device=device)
     pos_score = (z_nodes[edge_index[0]] * z_nodes[edge_index[1]]).sum(dim=-1)
     num_neg = max(1, int(num_pos * neg_ratio))
-    neg_src = torch.randint(0, num_nodes, (num_neg,), device=device)
-    neg_dst = torch.randint(0, num_nodes, (num_neg,), device=device)
+    positive_pairs = set(
+        tuple(sorted((int(u), int(v))))
+        for u, v in edge_index.detach().cpu().t().tolist()
+    )
+    negative_pairs = set()
+    attempts = 0
+    max_attempts = max(100, num_neg * 20)
+    while len(negative_pairs) < num_neg and attempts < max_attempts:
+        u = int(torch.randint(0, num_nodes, (1,), device=device).item())
+        v = int(torch.randint(0, num_nodes, (1,), device=device).item())
+        attempts += 1
+        if u == v:
+            continue
+        pair = tuple(sorted((u, v)))
+        if pair not in positive_pairs:
+            negative_pairs.add(pair)
+    if not negative_pairs:
+        return F.binary_cross_entropy_with_logits(
+            pos_score, torch.ones_like(pos_score), reduction="mean"
+        )
+    neg_pairs = torch.tensor(sorted(negative_pairs), dtype=torch.long, device=device).t()
+    neg_src, neg_dst = neg_pairs[0], neg_pairs[1]
     neg_score = (z_nodes[neg_src] * z_nodes[neg_dst]).sum(dim=-1)
-    return F.binary_cross_entropy_with_logits(pos_score, torch.ones_like(pos_score)) + \
-           F.binary_cross_entropy_with_logits(neg_score, torch.zeros_like(neg_score))
+    pos_loss = F.binary_cross_entropy_with_logits(
+        pos_score, torch.ones_like(pos_score), reduction="mean"
+    )
+    neg_loss = F.binary_cross_entropy_with_logits(
+        neg_score, torch.zeros_like(neg_score), reduction="mean"
+    )
+    return pos_loss + neg_loss
 
 
 def _build_reward_vec_2obj(r_perf: float, r_cost: float) -> np.ndarray:
     return np.array([r_perf, r_cost], dtype=np.float32)
 
 
-def _validate_ckpt_arch(ckpt: dict, cfg: Config, *, check_rl: bool = True):
+def _validate_ckpt_arch(
+    ckpt: dict,
+    cfg: Config,
+    *,
+    check_rl: bool = True,
+    require_ablation_match: bool = False,
+):
     arch = ckpt.get("arch_cfg") or ckpt.get("pretrain_cfg")
     if arch:
-        checks = [("d_in", cfg.vgae.d_in), ("d_latent", cfg.vgae.d_latent)]
+        checks = [
+            ("d_in", cfg.vgae.d_in),
+            ("d_latent", cfg.vgae.d_latent),
+            ("encoder_type", cfg.vgae.encoder_type),
+            ("temporal", cfg.vgae.temporal),
+        ]
         if check_rl:
             checks.extend([
                 ("d_sfc", cfg.qnet.d_sfc),
@@ -143,9 +374,22 @@ def _validate_ckpt_arch(ckpt: dict, cfg: Config, *, check_rl: bool = True):
         mismatches = [f"{k}: ckpt={arch[k]} != cfg={v}" for k, v in checks if k in arch and arch[k] != v]
         if mismatches:
             raise ValueError(f"Incompatible checkpoint architecture ({', '.join(mismatches)})")
-        ckpt_abl = ckpt.get("ablation_mode")
-        if check_rl and ckpt_abl and ckpt_abl != cfg.train.ablation_mode:
-            print(f"[WARN] checkpoint ablation_mode={ckpt_abl} differs from current={cfg.train.ablation_mode}")
+    ckpt_abl = ckpt.get("ablation_mode")
+    if check_rl and ckpt_abl and ckpt_abl != cfg.train.ablation_mode:
+        if require_ablation_match:
+            raise ValueError(
+                f"Checkpoint ablation_mode={ckpt_abl} "
+                f"does not match current={cfg.train.ablation_mode}"
+            )
+        print(f"[WARN] checkpoint ablation_mode={ckpt_abl} differs from current={cfg.train.ablation_mode}")
+
+
+def _validate_disjoint_episode_paths(
+    train_paths: list[str],
+    val_paths: list[str],
+    test_paths: list[str] | None = None,
+) -> dict:
+    return validate_disjoint_splits(train_paths, val_paths, test_paths or [])
 
 
 def load_pretrained_vgae(vgae: MNVGAE, checkpoint_path: str, device: torch.device, cfg: Config = None) -> optim.Optimizer | None:
@@ -184,16 +428,33 @@ def run_episode(
     ll_frozen: bool = False,
     online_adaptation: bool = False,
     adaptation_window_size: int = 50,
+    preference_updates_enabled: bool = True,
+    cost_reference_bounds: tuple[float, float] | None = None,
 ) -> dict:
     ep_hl_r, ep_ll_r, ep_r_acc, ep_r_cost = 0.0, 0.0, 0.0, 0.0
     vgae_loss_acc, hl_loss_acc, ll_loss_acc = 0.0, 0.0, 0.0
     vgae_updates, hl_updates, ll_updates = 0, 0, 0
     sfc_vgae_count, sfc_total_count, sfc_step_count = 0, 0, 0
     done = False
+    evaluation_scalarizer_state = (
+        copy.deepcopy(scalarizer.state_dict()) if not train else None
+    )
     failure_vec = cfg.pareto.failure_penalty_vector()
+    if cost_reference_bounds is None:
+        cost_reference_bounds = scenario_cost_reference_bounds(
+            env,
+            getattr(env, "_all_requests", []),
+        )
+    scalarizer.controller.set_cost_reference_bounds(*cost_reference_bounds)
 
     if vgae is not None:
-        vgae.reset_temporal_state(env.topology_id)
+        vgae.reset_temporal_state()
+        vgae._replay_history = (
+            ReplayObservationHistory(env.topology_id)
+            if train and cfg.train.ablation_mode != "HRL-noVGAE"
+            else None
+        )
+        vgae._last_replay_context = None
 
     w_accept, w_cost = (
         (float(fixed_weight[0]), float(fixed_weight[1]))
@@ -201,6 +462,7 @@ def run_episode(
         else (float(scalarizer.w_accept), float(scalarizer.w_cost))
     )
     init_w_accept, init_w_cost = w_accept, w_cost
+    init_theta = float(scalarizer.controller.theta)
     pareto_w = torch.tensor([w_accept, w_cost], dtype=torch.float32, device=device)
 
     win_accepted = 0
@@ -227,27 +489,34 @@ def run_episode(
         ):
             vgae_optimizer.zero_grad(set_to_none=True)
             vgae.train()
-            _is_pretrained = not any(
-                p.requires_grad
-                for n, p in vgae.named_parameters()
-                if any(n.startswith(s) for s in ("gcn0.", "skip.", "gcn_mu.", "gcn_logvar."))
-            )
             z_nodes_tr, z_global_tr, mu_tr, logvar_tr = vgae(
-                x, ei, graph_id=env.topology_id, update_temporal=_is_pretrained
+                x,
+                ei,
+                graph_id=env.topology_id,
+                update_temporal=False,
+                observation_id=(
+                    int(getattr(env, "_res_version", 0)),
+                    float(env.t),
+                ),
             )
             v_loss = _compute_recon_loss_sampled(
                 z_nodes_tr, ei, env.num_nodes, cfg.vgae.neg_sample_ratio, device
             ) + vgae.kl_loss(mu_tr, logvar_tr)
             v_loss.backward()
             vgae_optimizer.step()
+            vgae.mark_encoder_updated()
             vgae_loss_acc += v_loss.item()
             vgae_updates += 1
             vgae.eval()
-            with torch.no_grad():
-                z_nodes, z_global, mu, logvar = vgae(
-                    x, ei, graph_id=env.topology_id, update_temporal=True
+            temporal_output = refresh_online_temporal_history(
+                getattr(vgae, "_replay_history", None), vgae, device
+            )
+            if temporal_output is not None:
+                z_nodes, z_global, mu, logvar = temporal_output
+            else:
+                z_nodes, z_global, x, ei, mu, logvar = encode_graph(
+                    vgae, env, device, cfg
                 )
-            z_nodes, z_global = z_nodes.detach(), z_global.detach()
             z_nodes_cpu = z_nodes.cpu() if train else None
             sfc_vgae_count = 0
 
@@ -261,9 +530,12 @@ def run_episode(
                 z_nodes_cpu = z_nodes.cpu() if train else None
             continue
 
-        pre_sfc_state = (z_nodes, z_global, z_nodes_cpu, x, ei)
+        pre_sfc_replay_ref = getattr(vgae, "_last_replay_context", None)
         prev_hl_z_global = z_global.detach().cpu() if train else None
         sfc_idx, selected_sfc = hl_res
+        sfc_scalar_cpu = torch.from_numpy(
+            env.get_sfc_scalar_features(selected_sfc, env.t)
+        ).float()
         sfc_feat = build_sfc_feature(selected_sfc, env.t, z_nodes, env, device)
         sfc_feat_cpu = sfc_feat.cpu() if train else None
         pareto_w_cpu = pareto_w.cpu() if train else None
@@ -274,6 +546,8 @@ def run_episode(
         for i in range(selected_sfc.F_k):
             vnf = selected_sfc.vnf_sequence[i]
             ll_mask_i = env.build_ll_mask(vnf.cpu_req, vnf.ram_req, vnf.hdd_req, t=cur_t)
+            if train and i > 0:
+                ll_records[-1]["next_mask"] = ll_mask_i
             z_prev = z_nodes[curr_src].detach()
             vnf_feat = build_vnf_feature(vnf, cfg, device, env=env)
 
@@ -290,6 +564,17 @@ def run_episode(
                 z_global.cpu(), z_prev.cpu(), z_nodes_cpu[chosen_node],
                 vnf_feat.cpu(), sfc_feat_cpu, pareto_w_cpu,
             ) if train else None
+            state_ref = (
+                {
+                    "graph": getattr(vgae, "_last_replay_context", None),
+                    "source": int(curr_src),
+                    "candidate": int(chosen_node),
+                    "sfc_source": int(selected_sfc.source),
+                    "sfc_dest": int(selected_sfc.dest),
+                    "scalars": sfc_scalar_cpu,
+                }
+                if train else None
+            )
 
             path = custom_dijkstra(
                 env.G, curr_src, chosen_node, selected_sfc.bandwidth,
@@ -297,18 +582,30 @@ def run_episode(
                 0.0 if cfg.train.ablation_mode == "DefaultBaseline" else cfg.reward.lambda_penalty,
                 t=cur_t,
             )
-            if path is None or env.get_node_cpu_free(chosen_node, cur_t) < vnf.cpu_req:
+            if path is None:
                 embedding_failed = True
                 ll_records.append({
                     "state": state_record, "path_cost": 0.0, "path_delay": 0.0,
                     "target_node": chosen_node, "serve_end": cur_t, "load_std": 0.0,
+                    "state_ref": state_ref,
                 })
                 break
 
-            link_delay = sum(env.G[path[k]][path[k + 1]]["delay"] for k in range(len(path) - 1)) if len(path) > 1 else 0.0
-            serve_start = cur_t + link_delay
+            serve_start = env.route_arrival_time(path, cur_t)
             proc_delay = env.G.nodes[chosen_node].get("proc_delay", 0.0) + vnf.delay_at(chosen_node)
             serve_end = serve_start + proc_delay
+            host_mask = env.build_ll_mask(
+                vnf.cpu_req, vnf.ram_req, vnf.hdd_req,
+                t=serve_start, t_end=serve_end,
+            )
+            if not host_mask[chosen_node]:
+                embedding_failed = True
+                ll_records.append({
+                    "state": state_record, "path_cost": 0.0, "path_delay": 0.0,
+                    "target_node": chosen_node, "serve_end": serve_end, "load_std": 0.0,
+                    "state_ref": state_ref,
+                })
+                break
 
             env.allocate(
                 chosen_node, path, vnf.cpu_req, selected_sfc.bandwidth,
@@ -323,18 +620,22 @@ def run_episode(
             ll_records.append({
                 "state": state_record, "path_cost": p_cost, "path_delay": p_delay,
                 "target_node": chosen_node, "serve_end": serve_end, "load_std": load_std_step,
+                "state_ref": state_ref,
             })
             curr_src = chosen_node
             cur_t = serve_end
 
             if i < selected_sfc.F_k - 1:
                 z_nodes, z_global, x, ei, _, _ = encode_graph(
-                    vgae, env, device, cfg, update_temporal=False, t=cur_t
+                    vgae, env, device, cfg, t=cur_t
                 )
                 if train:
                     z_nodes_cpu = z_nodes.cpu()
                     ll_records[-1]["next_z_global"] = z_global.cpu()
                     ll_records[-1]["next_z_nodes"] = z_nodes_cpu
+                    ll_records[-1]["next_replay_ref"] = getattr(
+                        vgae, "_last_replay_context", None
+                    )
 
         dest_cost, dest_delay, load_std_dest = 0.0, 0.0, 0.0
         if not embedding_failed:
@@ -347,8 +648,7 @@ def run_episode(
             if dest_path is None:
                 embedding_failed = True
             else:
-                dest_delay_val = sum(env.G[dest_path[k]][dest_path[k + 1]]["delay"] for k in range(len(dest_path) - 1)) if len(dest_path) > 1 else 0.0
-                dest_end = cur_t + dest_delay_val
+                dest_end = env.route_arrival_time(dest_path, cur_t)
                 env.allocate(selected_sfc.dest, dest_path, 0.0, selected_sfc.bandwidth, t_start=cur_t, t_end=dest_end)
                 partial_allocations.append(
                     (selected_sfc.dest, dest_path, 0.0, selected_sfc.bandwidth, 0.0, 0.0, cur_t, dest_end)
@@ -366,13 +666,19 @@ def run_episode(
             env.remove_sfc_from_queue(selected_sfc)
             env.reject_sfc(selected_sfc, partial_allocations)
             if partial_allocations:
-                z_nodes, z_global, z_nodes_cpu, x, ei = pre_sfc_state
+                z_nodes, z_global, x, ei, _, _ = encode_graph(
+                    vgae, env, device, cfg
+                )
+                z_nodes_cpu = z_nodes.cpu() if train else None
             hl_reward_vec = failure_vec.copy()
             r_H = scalarizer.scalarize(float(failure_vec[0]), float(failure_vec[1]), w_accept, w_cost)
             if train and ll_records:
                 ll_fail_vec = failure_vec / max(1, len(ll_records))
                 for rec in ll_records:
-                    ll_agent.store_transition(rec["state"], None, ll_fail_vec, 1.0)
+                    ll_agent.store_transition(
+                        rec["state"], None, ll_fail_vec, 1.0,
+                        state_ref=rec["state_ref"],
+                    )
         else:
             deploy_cost = total_deploy_cost(env.G, partial_allocations, cfg)
             env.commit_sfc(selected_sfc, partial_allocations, deploy_cost=deploy_cost)
@@ -380,7 +686,7 @@ def run_episode(
             sfc_vgae_count += 1
 
             z_nodes, z_global, x, ei, _, _ = encode_graph(
-                vgae, env, device, cfg, update_temporal=False
+                vgae, env, device, cfg
             )
             z_nodes_cpu = z_nodes.cpu() if train else None
 
@@ -419,7 +725,8 @@ def run_episode(
             r_cost_c = float(1.0 - norm_cost)
             hl_reward_vec = _build_reward_vec_2obj(r_acc_c, r_cost_c)
             r_H = scalarizer.scalarize(r_acc_c, r_cost_c, w_accept, w_cost)
-            scalarizer.update_utopia(r_acc_c, r_cost_c)
+            if train:
+                scalarizer.update_utopia(r_acc_c, r_cost_c)
             ep_r_acc += r_acc_c
             ep_r_cost += r_cost_c
             ep_ll_r += r_bar_quality
@@ -440,22 +747,38 @@ def run_episode(
                             cur_rec["next_z_nodes"],
                             build_vnf_feature_cpu(selected_sfc.vnf_sequence[k + 1], cfg, env=env),
                             sfc_feat_cpu,
-                            env.build_ll_mask(
-                                selected_sfc.vnf_sequence[k + 1].cpu_req,
-                                selected_sfc.vnf_sequence[k + 1].ram_req,
-                                selected_sfc.vnf_sequence[k + 1].hdd_req,
-                                t=cur_rec["serve_end"],
-                            ),
+                            cur_rec["next_mask"],
                             pareto_w_cpu,
                         )
                     )
-                    ll_agent.store_transition(cur_rec["state"], next_s, r_vec, float(is_term))
+                    next_state_ref = (
+                        None
+                        if is_term
+                        else {
+                            "graph": cur_rec["next_replay_ref"],
+                            "source": int(cur_rec["target_node"]),
+                            "sfc_source": int(selected_sfc.source),
+                            "sfc_dest": int(selected_sfc.dest),
+                            "scalars": sfc_scalar_cpu,
+                        }
+                    )
+                    ll_agent.store_transition(
+                        cur_rec["state"], next_s, r_vec, float(is_term),
+                        state_ref=cur_rec["state_ref"],
+                        next_state_ref=next_state_ref,
+                    )
 
         ep_hl_r += r_H
         if env._dataset_mode:
             env._flush_arrivals()
 
         if train:
+            while not env.queue and not done:
+                done = env.step_time()
+                if done:
+                    break
+                z_nodes, z_global, x, ei, mu, logvar = encode_graph(vgae, env, device, cfg)
+                z_nodes_cpu = z_nodes.cpu()
             next_sfcs = [q for q in env.queue if not q.is_expired(env.t)]
             next_feats = [
                 build_sfc_feature_cpu(q, env.t, z_nodes_cpu, env)
@@ -464,18 +787,46 @@ def run_episode(
             hl_done = not env.queue and (
                 not hasattr(env, "_req_cursor") or env._req_cursor >= len(env._all_requests)
             )
+            next_replay_ref = getattr(vgae, "_last_replay_context", None)
+            next_candidate_refs = [
+                {
+                    "source": int(q.source),
+                    "dest": int(q.dest),
+                    "scalars": torch.from_numpy(
+                        env.get_sfc_scalar_features(q, env.t)
+                    ).float(),
+                }
+                for q in next_sfcs
+            ]
             hl_agent.store_transition(
                 prev_hl_z_global, sfc_feat_cpu, pareto_w_cpu, sfc_idx, hl_reward_vec,
                 z_global.cpu(), next_feats, pareto_w_cpu,
                 float(hl_done), valid_action_mask=np.ones(len(next_feats), dtype=bool),
+                state_ref={
+                    "graph": pre_sfc_replay_ref,
+                    "source": int(selected_sfc.source),
+                    "dest": int(selected_sfc.dest),
+                    "scalars": sfc_scalar_cpu,
+                },
+                next_state_ref={
+                    "graph": next_replay_ref,
+                    "candidates": next_candidate_refs,
+                },
             )
 
         if train and (sfc_total_count % cfg.train.train_interval_sfc == 0):
+            replay_refresh = (
+                None
+                if cfg.train.ablation_mode == "HRL-noVGAE"
+                else lambda contexts: refresh_replay_embeddings(
+                    contexts, vgae, device, cfg
+                )
+            )
             if cfg.train.ablation_mode in [
                 "HRL-VGAE", "HRL-noVGAE", "HRL-MLP", "HRL-noGRU", "HRL-noPref",
                 "Random-Fit", "Random-HL", "GreedyFIFO", "FIFO-HL",
             ] and not ll_frozen:
-                loss_ll = ll_agent.train_step()
+                loss_ll = ll_agent.train_step(refresh_fn=replay_refresh)
                 if loss_ll is not None:
                     ll_loss_acc += loss_ll
                     ll_updates += 1
@@ -483,7 +834,7 @@ def run_episode(
                 "HRL-VGAE", "HRL-noVGAE", "HRL-MLP", "HRL-noGRU", "HRL-noPref",
                 "GreedyLowLevel", "Greedy-LL",
             ]:
-                loss_hl = hl_agent.train_step()
+                loss_hl = hl_agent.train_step(refresh_fn=replay_refresh)
                 if loss_hl is not None:
                     hl_loss_acc += loss_hl
                     hl_updates += 1
@@ -510,7 +861,13 @@ def run_episode(
                     "accepted": win_accepted,
                     "ar": win_ar,
                     "total_cost": win_cost,
-                    "cost_per_accepted": win_cpa if win_cpa is not None else 0.0,
+                    "cost_per_accepted": win_cpa,
+                    "normalized_cost": (
+                        normalize_cost(win_cpa, *cost_reference_bounds)
+                        if win_cpa is not None else None
+                    ),
+                    "cost_reference_min": cost_reference_bounds[0],
+                    "cost_reference_max": cost_reference_bounds[1],
                     "prev_w_acc": prev_w[0],
                     "prev_w_cost": prev_w[1],
                     "new_w_acc": w_accept,
@@ -524,6 +881,8 @@ def run_episode(
             if not done:
                 z_nodes, z_global, x, ei, _mu, _logvar = encode_graph(vgae, env, device, cfg)
                 z_nodes_cpu = z_nodes.cpu() if train else None
+
+    env.drain_pending_operations()
 
     if (not train) and online_adaptation and (fixed_weight is None) and win_attempted > 0:
         win_ar = win_accepted / win_attempted
@@ -542,7 +901,13 @@ def run_episode(
             "accepted": win_accepted,
             "ar": win_ar,
             "total_cost": win_cost,
-            "cost_per_accepted": win_cpa if win_cpa is not None else 0.0,
+            "cost_per_accepted": win_cpa,
+            "normalized_cost": (
+                normalize_cost(win_cpa, *cost_reference_bounds)
+                if win_cpa is not None else None
+            ),
+            "cost_reference_min": cost_reference_bounds[0],
+            "cost_reference_max": cost_reference_bounds[1],
             "prev_w_acc": prev_w[0],
             "prev_w_cost": prev_w[1],
             "new_w_acc": w_accept,
@@ -563,18 +928,76 @@ def run_episode(
 
     cost_per_accepted_val = (env.total_deploy_cost / env.accepted) if env.accepted > 0 else None
     post_w_accept, post_w_cost = w_accept, w_cost
+    controller = scalarizer.controller
+    preference_update = {
+        "called": False,
+        "status": "skipped",
+        "reason": "adaptation_disabled",
+        "ar": env.acceptance_ratio(),
+        "cost_per_accepted": cost_per_accepted_val,
+        "normalized_cost": (
+            normalize_cost(cost_per_accepted_val, *cost_reference_bounds)
+            if cost_per_accepted_val is not None else None
+        ),
+        "cost_reference_min": cost_reference_bounds[0],
+        "cost_reference_max": cost_reference_bounds[1],
+        "ar_history_size": len(controller.ar_history),
+        "cost_history_size": len(controller.cost_history),
+        "required_history_size": controller.window_n if controller.mode == "adaptive" else 0,
+        "theta_before": float(controller.theta),
+        "theta_after": float(controller.theta),
+        "w_before": (float(controller.w_acc), float(controller.w_cost)),
+        "w_after": (float(controller.w_acc), float(controller.w_cost)),
+        "delta_w_acc": 0.0,
+        "propagated_to_next_policy_decision": False,
+    }
     if train and fixed_weight is None:
-        scalarizer.controller.observe_training_sample(
+        controller.observe_training_sample(
             env.acceptance_ratio(), env.accepted, cost_per_accepted_val
         )
-        post_w_accept, post_w_cost = scalarizer.adapt_weights(
-            env.acceptance_ratio(),
-            cost_per_accepted_val,
-            accepted=env.accepted,
-            total_cost=env.total_deploy_cost,
-        )
+        if preference_updates_enabled:
+            theta_before = float(controller.theta)
+            w_before = controller.weights
+            post_w_accept, post_w_cost = scalarizer.adapt_weights(
+                env.acceptance_ratio(),
+                cost_per_accepted_val,
+                accepted=env.accepted,
+                total_cost=env.total_deploy_cost,
+            )
+            record = controller.history[-1]
+            preference_update = {
+                "called": True,
+                "status": record.status,
+                "reason": record.reason,
+                "ar": record.ar,
+                "cost_per_accepted": record.cost_per_accepted,
+                "normalized_cost": record.normalized_cost,
+                "cost_reference_min": record.cost_reference_min,
+                "cost_reference_max": record.cost_reference_max,
+                "ar_history_size": record.ar_history_size,
+                "cost_history_size": record.cost_history_size,
+                "required_history_size": record.required_history_size,
+                "theta_before": theta_before,
+                "theta_after": float(controller.theta),
+                "w_before": w_before,
+                "w_after": controller.weights,
+                "delta_w_acc": float(controller.w_acc - w_before[0]),
+                "propagated_to_next_policy_decision": True,
+            }
+        else:
+            preference_update["reason"] = "training_warmup"
+            preference_update["propagated_to_next_policy_decision"] = True
+    elif train and fixed_weight is not None:
+        preference_update["reason"] = "fixed_weight_override"
+
+    post_theta = float(controller.theta)
+    if evaluation_scalarizer_state is not None:
+        scalarizer.load_state_dict(evaluation_scalarizer_state)
 
     generated_requests = len(env._all_requests) if getattr(env, "_dataset_mode", False) else env.total_attempted
+    if vgae is not None:
+        vgae._replay_history = None
+        vgae._last_replay_context = None
 
     return {
         "hl_reward": ep_hl_r, "ll_reward": ep_ll_r,
@@ -592,9 +1015,19 @@ def run_episode(
         "epsilon_hl": hl_agent.epsilon, "epsilon_ll": ll_agent.epsilon,
         "total_deploy_cost": env.total_deploy_cost,
         "avg_cost_per_accepted": cost_per_accepted_val if cost_per_accepted_val is not None else 0.0,
+        "cost_per_accepted": cost_per_accepted_val,
+        "normalized_cost": (
+            normalize_cost(cost_per_accepted_val, *cost_reference_bounds)
+            if cost_per_accepted_val is not None else None
+        ),
+        "cost_reference_min": cost_reference_bounds[0],
+        "cost_reference_max": cost_reference_bounds[1],
         "total_node_placement_cost": env.total_node_placement_cost,
         "w_accept": init_w_accept, "w_cost": init_w_cost,
         "post_w_accept": post_w_accept, "post_w_cost": post_w_cost,
+        "preference_theta": init_theta,
+        "post_preference_theta": post_theta,
+        "preference_update": preference_update,
         "window_logs": window_logs,
         "pareto_archive_size": len(pareto_archive) if pareto_archive else 0,
     }
@@ -602,14 +1035,14 @@ def run_episode(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train-dir", type=str, default="data/train")
+    parser.add_argument("--train-dir", type=str, default="")
     parser.add_argument("--train-file", type=str, default="")
     parser.add_argument("--val-dir", type=str, default="")
     parser.add_argument("--val-file", type=str, default="")
-    parser.add_argument("--checkpoint", type=str, default="vgae_hrl_ql_checkpoint.pt")
+    parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--pretrained-vgae", type=str, default="")
     parser.add_argument("--ll-checkpoint", type=str, default="")
-    parser.add_argument("--csv", type=str, default="training_log.csv")
+    parser.add_argument("--csv", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--passes-per-file", type=int, default=1)
     parser.add_argument("--warmup-epochs", type=int, default=2)
@@ -632,9 +1065,8 @@ def main():
         "--controller-mode",
         type=str,
         default="adaptive",
-        choices=["adaptive", "target_feedback", "operational_feedback", "ar_only", "fixed", "random_continuous"],
+        choices=["adaptive", "target_feedback", "operational_feedback", "ar_only", "fixed"],
     )
-    parser.add_argument("--random-pref-prob", type=float, default=0.5)
     parser.add_argument("--target-ar", type=float, default=None)
     parser.add_argument("--cost-budget", type=float, default=None)
     parser.add_argument("--alpha-w", type=float, default=0.05)
@@ -645,12 +1077,32 @@ def main():
     parser.add_argument("--no-gru", action="store_true")
     parser.add_argument("--encoder-type", type=str, default="vgae", choices=["vgae", "gcn", "mlp"])
     parser.add_argument("--no-pref-state", action="store_true")
+    parser.add_argument("--topology", type=str, default=None)
+    parser.add_argument("--distribution", type=str, default=None)
+    parser.add_argument("--difficulty", "--workload", dest="difficulty", type=str, default=None)
     args = parser.parse_args()
+
+    experiment_config = load_experiment_config()
+    topology, distribution, difficulty = resolve_scenario(
+        experiment_config,
+        args.topology,
+        args.distribution,
+        args.difficulty,
+    )
+    args.ablation = args.ablation or experiment_config["experiment"]["ablation"]
+    scenario = f"{topology.lower()}_{distribution.lower()}_{difficulty.lower()}"
+    if not args.train_file:
+        args.train_file = str(Path(experiment_config["paths"]["testcase_dir"]).resolve() / f"{scenario}.json")
+    if args.checkpoint is None:
+        args.checkpoint = resolve_checkpoint_output(
+            experiment_config, topology, distribution, difficulty, args.ablation
+        )
+    if args.csv is None:
+        args.csv = str(Path(experiment_config["paths"]["logs_dir"]).resolve() / f"{scenario}.csv")
 
     cfg = Config()
     cfg.train.ablation_mode = args.ablation
     cfg.train.seed = DEFAULT_SEED
-    cfg.train.random_pref_prob = float(np.clip(args.random_pref_prob, 0.0, 1.0))
     cfg.vgae.encoder_type = "mlp" if args.ablation == "HRL-MLP" else args.encoder_type
     if args.ablation == "HRL-noGRU" or args.no_gru:
         cfg.vgae.temporal = False
@@ -675,6 +1127,20 @@ def main():
     if not train_paths:
         raise FileNotFoundError("No training files found.")
     val_paths = [args.val_file] if args.val_file else (discover_episodes(args.val_dir) if args.val_dir else [])
+    test_root = Path(experiment_config["paths"]["test_episode_dir"])
+    if not test_root.is_absolute():
+        test_root = Path(__file__).resolve().parent.parent / test_root
+    test_root = test_root.resolve()
+    test_scenario_dir = (
+        test_root / topology.lower() / distribution.lower() / difficulty.lower()
+    )
+    test_paths = sorted(str(path) for path in test_scenario_dir.glob("episode_*.json"))
+    split_manifests = _validate_disjoint_episode_paths(
+        train_paths, val_paths, test_paths
+    )
+    checkpoint_metadata = build_checkpoint_metadata(
+        cfg, split_manifests, str(test_root)
+    )
     best_ckpt_path = ""
     if val_paths:
         root, ext = os.path.splitext(args.checkpoint)
@@ -720,7 +1186,17 @@ def main():
 
     if args.resume_train and os.path.isfile(args.checkpoint):
         _rckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-        _validate_ckpt_arch(_rckpt, cfg, check_rl=True)
+        validate_checkpoint_compatibility(
+            _rckpt.get("experiment_metadata"), cfg
+        )
+        saved_split = _rckpt["experiment_metadata"].get("data_split")
+        if saved_split != checkpoint_metadata["data_split"]:
+            raise ValueError(
+                "Cannot resume training with different train/validation/test episode splits."
+            )
+        _validate_ckpt_arch(
+            _rckpt, cfg, check_rl=True, require_ablation_match=True
+        )
         vgae_state = _rckpt["vgae"]
         if not cfg.vgae.temporal:
             vgae_state = {k: v for k, v in vgae_state.items() if not k.startswith("temporal_cell.")}
@@ -754,8 +1230,18 @@ def main():
         best_val_ar = float(_rckpt.get("best_val_ar", -1.0))
         best_val_cost = float(_rckpt.get("best_val_cost", float("inf")))
         if "hl_buffer" in _rckpt:
+            if any(len(transition) < 12 for transition in _rckpt["hl_buffer"]):
+                raise ValueError(
+                    "Saved HL replay lacks raw observations; resume without legacy replay "
+                    "or retrain to refresh embeddings."
+                )
             hl_agent.buffer.buf.extend(_rckpt["hl_buffer"])
         if "ll_buffer" in _rckpt:
+            if any(len(transition) < 6 for transition in _rckpt["ll_buffer"]):
+                raise ValueError(
+                    "Saved LL replay lacks raw observations; resume without legacy replay "
+                    "or retrain to refresh embeddings."
+                )
             ll_agent.buffer.buf.extend(_rckpt["ll_buffer"])
         rng_s = _rckpt.get("rng_states")
         if rng_s:
@@ -768,6 +1254,8 @@ def main():
 
     parsed_cache = {p: parse_episode(p) for p in train_paths} if len(train_paths) <= 50 else {}
     val_cache = {p: parse_episode(p) for p in val_paths} if val_paths else {}
+    train_cost_bounds = cost_reference_bounds_for_paths(train_paths, cfg)
+    val_cost_bounds = cost_reference_bounds_for_paths(val_paths, cfg) if val_paths else {}
 
     def _build_ckpt_payload(epoch_num: int) -> dict:
         payload = {
@@ -780,11 +1268,13 @@ def main():
                 "d_hidden": cfg.vgae.d_hidden,
                 "d_latent": cfg.vgae.d_latent,
                 "temporal": cfg.vgae.temporal,
+                "encoder_type": cfg.vgae.encoder_type,
                 "d_sfc": cfg.qnet.d_sfc,
                 "d_vnf": cfg.qnet.d_vnf,
                 "d_hl_input": cfg.d_hl_input,
                 "d_ll_input": cfg.d_ll_input,
             },
+            "experiment_metadata": checkpoint_metadata,
             "env_meta": env_meta,
             "hl_target_q": hl_agent.target_net.state_dict(),
             "ll_target_q": ll_agent.target_net.state_dict(),
@@ -833,11 +1323,6 @@ def main():
                         if is_warmup:
                             hl_agent.epsilon, ll_agent.epsilon = 1.0, 1.0
 
-                        fixed_w_ep = None
-                        if cfg.pareto.controller_mode == "adaptive" and random.random() < cfg.train.random_pref_prob:
-                            w_rand = random.uniform(cfg.pareto.w_min, cfg.pareto.w_max)
-                            fixed_w_ep = (w_rand, 1.0 - w_rand)
-
                         env.reset(G, reqs, topology_id=topo_id)
                         env._episode_id = global_ep
                         ep_start = time.perf_counter()
@@ -846,8 +1331,10 @@ def main():
                             env, vgae, hl_agent, ll_agent, vgae_optimizer, scalarizer, cfg, device,
                             pareto_archive=pareto_archive, tracker=tracker, train=True,
                             verbose=args.verbose and global_ep <= 2,
-                            fixed_weight=fixed_w_ep,
+                            fixed_weight=None,
                             ll_frozen=ll_frozen,
+                            preference_updates_enabled=not is_warmup,
+                            cost_reference_bounds=train_cost_bounds[str(Path(path).resolve())],
                         )
 
                         if not is_warmup:
@@ -871,6 +1358,28 @@ def main():
                             f"time={time.perf_counter() - ep_start:.1f}s",
                             flush=True,
                         )
+                        pref = stats["preference_update"]
+                        pref_cost = pref["cost_per_accepted"]
+                        pref_cost_text = "N/A" if pref_cost is None else f"{pref_cost:.3f}"
+                        norm_cost = pref.get("normalized_cost")
+                        norm_cost_text = "N/A" if norm_cost is None else f"{norm_cost:.4f}"
+                        print(
+                            f"[PREFERENCE] Ep {global_ep} | "
+                            f"status={pref['status']} | reason={pref['reason']} | "
+                            f"called={pref['called']} | AR={pref['ar']:.3f} | "
+                            f"cost_per_accepted={pref_cost_text} | normalized_cost={norm_cost_text} "
+                            f"[{pref.get('cost_reference_min')},{pref.get('cost_reference_max')}] | "
+                            f"history={pref['ar_history_size']}/{pref['cost_history_size']} "
+                            f"(required={pref['required_history_size']}) | "
+                            f"theta={pref['theta_before']:.4f}->{pref['theta_after']:.4f} | "
+                            f"episode_w=({stats['w_accept']:.4f},{stats['w_cost']:.4f})->"
+                            f"({stats['post_w_accept']:.4f},{stats['post_w_cost']:.4f}) | "
+                            f"update_w=({pref['w_before'][0]:.4f},{pref['w_before'][1]:.4f})->"
+                            f"({pref['w_after'][0]:.4f},{pref['w_after'][1]:.4f}) | "
+                            f"delta_w_acc={pref['delta_w_acc']:+.5f} | "
+                            f"next_decision={pref['propagated_to_next_policy_decision']}",
+                            flush=True,
+                        )
 
                 if val_paths and (not is_warmup or epoch == args.epochs):
                     prev_hl_eps, prev_ll_eps = hl_agent.epsilon, ll_agent.epsilon
@@ -881,9 +1390,17 @@ def main():
                             for vp in val_paths:
                                 vG, vreqs, _, vtopo = val_cache[vp]
                                 env.reset(vG, vreqs, topology_id=vtopo)
-                                vstats = run_episode(env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device, train=False)
+                                vstats = run_episode(
+                                    env, vgae, hl_agent, ll_agent, None, scalarizer, cfg, device,
+                                    train=False,
+                                    cost_reference_bounds=val_cost_bounds[str(Path(vp).resolve())],
+                                )
                                 val_ars.append(float(vstats["acceptance_ratio"]))
-                                val_costs.append(float(vstats["total_deploy_cost"]))
+                                val_costs.append(
+                                    float(vstats["normalized_cost"])
+                                    if vstats["normalized_cost"] is not None
+                                    else 1.0
+                                )
                     finally:
                         hl_agent.epsilon, ll_agent.epsilon = prev_hl_eps, prev_ll_eps
                     v_ar, v_cost = float(np.mean(val_ars)), float(np.mean(val_costs))

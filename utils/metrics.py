@@ -13,12 +13,17 @@ class EpisodeMetrics:
     ll_loss: float = 0.0
     accepted: int = 0
     rejected: int = 0
+    expired: int = 0
     acceptance_ratio: float = 0.0
     avg_hops: float = 0.0
     avg_link_util: float = 0.0
     avg_cpu_util: float = 0.0
     total_revenue: float = 0.0
     total_deploy_cost: float = 0.0
+    cost_per_accepted: float | None = None
+    normalized_cost: float | None = None
+    cost_reference_min: float = 0.0
+    cost_reference_max: float = 0.0
     epsilon: float = 1.0
     w_accept: float = 0.5
     w_cost: float = 0.5
@@ -61,12 +66,23 @@ class MetricsTracker:
             ll_loss=stats["ll_loss"],
             accepted=stats["accepted"],
             rejected=stats["rejected"],
+            expired=stats.get("expired", 0),
             acceptance_ratio=stats["acceptance_ratio"],
             avg_hops=float(np.mean(self._hop_buf)) if self._hop_buf else 0.0,
             avg_link_util=float(np.mean(link_utils)) if link_utils else 0.0,
             avg_cpu_util=float(np.mean(cpu_utils)) if cpu_utils else 0.0,
             total_revenue=float(np.sum(self._revenue_buf)),
             total_deploy_cost=stats.get("total_deploy_cost", 0.0),
+            cost_per_accepted=(
+                float(stats["cost_per_accepted"])
+                if stats.get("cost_per_accepted") is not None else None
+            ),
+            normalized_cost=(
+                float(stats["normalized_cost"])
+                if stats.get("normalized_cost") is not None else None
+            ),
+            cost_reference_min=float(stats.get("cost_reference_min", 0.0)),
+            cost_reference_max=float(stats.get("cost_reference_max", 0.0)),
             epsilon=stats.get("epsilon_hl", 1.0),
             w_accept=stats.get("w_accept", 0.5),
             w_cost=stats.get("w_cost", 0.5),
@@ -83,6 +99,8 @@ class MetricsTracker:
         return float(np.mean([getattr(m, key) for m in window]))
 
     CSV_HEADER = (
-        "episode,hl_reward,ll_reward,vgae_loss,hl_loss,ll_loss,accepted,rejected,acceptance_ratio,"
-        "avg_hops,avg_link_util,avg_cpu_util,total_revenue,total_deploy_cost,epsilon,w_accept,w_cost\n"
+        "episode,hl_reward,ll_reward,vgae_loss,hl_loss,ll_loss,accepted,rejected,expired,acceptance_ratio,"
+        "avg_hops,avg_link_util,avg_cpu_util,total_revenue,total_deploy_cost,"
+        "cost_per_accepted,normalized_cost,cost_reference_min,cost_reference_max,"
+        "epsilon,w_accept,w_cost\n"
     )
